@@ -1604,6 +1604,35 @@ int VpPoll(VPSession* s, wchar_t* out_err, int cch_err) {
     return VP_POLL_READY;
 }
 
+// web 协议把 m3u8 委托给 ttp_v_hls.dll 摊平成 TS 本地流（via_hls）。缓冲数据
+// 只有内部 HLS 会话知道，这里把它的 poll_buffering/poll_buffered 透传给宿主，
+// 否则宿主拿到的 web 会话没有这两个 API → 进度条缓冲段永远不显示（ahead=-1）。
+int VpPollBuffering(VPSession* s) {
+    if (!s) return -1;
+    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
+    if (st && st->via_hls && st->hls_session && st->hls_api.poll_buffering)
+        return st->hls_api.poll_buffering(st->hls_session);
+    return -1;
+}
+
+int VpPollBuffered(VPSession* s) {
+    if (!s) return -1;
+    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
+    if (st && st->via_hls && st->hls_session && st->hls_api.poll_buffered)
+        return st->hls_api.poll_buffered(st->hls_session);
+    return -1;
+}
+
+// 实际服务分片起点（媒体秒）：透传给内部 HLS 会话，供宿主校正 seek 后
+// MF 回退关键帧造成的进度偏差。
+double VpPollServedPos(VPSession* s) {
+    if (!s) return -1.0;
+    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
+    if (st && st->via_hls && st->hls_session && st->hls_api.poll_served_pos)
+        return st->hls_api.poll_served_pos(st->hls_session);
+    return -1.0;
+}
+
 void VpClose(VPSession* s) {
     if (!s) return;
     const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
@@ -1634,6 +1663,9 @@ HRESULT WINAPI ttpGetVideoProtocol(VPProtocolApi* out) {
     out->open = VpOpen;
     out->poll = VpPoll;
     out->close = VpClose;
+    out->poll_buffering = VpPollBuffering;
+    out->poll_buffered = VpPollBuffered;
+    out->poll_served_pos = VpPollServedPos;
     return S_OK;
 }
 

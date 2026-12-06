@@ -77,6 +77,12 @@ typedef struct VPProtocolApi {
     // poll_buffering 的 15s 百分比目标在长片上只有几像素，看不出进度）。
     // 同样可为 NULL。
     int (*poll_buffered)(VPSession* s);
+    // ── ABI v1 末尾继续追加（二进制兼容）──
+    // 当前**正在服务**的分片在媒体时间轴上的起始秒（点播；未知/直播/不支持
+    // 返回 -1，可为 NULL）。宿主用它校正「seek 后 MF 回退到关键帧」造成的
+    // 进度偏差：用户拖到 1418s，MF 可能从 1406s 的关键帧开始解码，进度条应
+    // 反映实际画面位置而不是拖动目标。
+    double (*poll_served_pos)(VPSession* s);
 } VPProtocolApi;
 
 // ── 每个协议 DLL 的唯一导出（对齐音频插件 ttpGetSoundAddIn 的工厂模式）──

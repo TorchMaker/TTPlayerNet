@@ -48,6 +48,10 @@ public:
     static int  PollBuffering(ProtocolSession* s);
     // 前方连续就绪秒数（cap 300）：进度条浅色缓冲段用。
     static int  PollBuffered(ProtocolSession* s);
+    // 当前正在服务的分片在媒体时间轴上的起始秒（点播）。
+    // -1 = 会话无效 / 直播 / 协议 DLL 不支持（旧插件未填 poll_served_pos）。
+    // 宿主用它校正 seek 后 MF 回退到关键帧造成的进度偏差。
+    static double PollServedPos(ProtocolSession* s);
 
 private:
     VideoProtocolRegistry() = default;

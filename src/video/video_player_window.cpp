@@ -307,11 +307,13 @@ constexpr COLORREF kVidBarLine = RGB(38, 46, 62);   // 栏分隔线
 constexpr COLORREF kVidText = RGB(232, 238, 244);
 constexpr COLORREF kVidDim = RGB(138, 150, 166);
 constexpr COLORREF kVidTrack = RGB(48, 56, 72);     // 进度条轨道
-constexpr COLORREF kVidBuffered = RGB(96, 118, 150); // 进度条已缓冲段（浅蓝灰）
+constexpr COLORREF kVidBuffered = RGB(128, 150, 185); // 进度条已缓冲段（明显亮于轨道，用户要求可见）
 constexpr COLORREF kVidAccent = RGB(38, 166, 205);  // 主色（与应用一致）
 constexpr COLORREF kVidAccentHot = RGB(64, 190, 226);
 constexpr COLORREF kVidHot = RGB(52, 62, 80);       // 控件悬停底
 constexpr COLORREF kVidError = RGB(235, 100, 100);
+// 缓冲段最小可见宽度：几十秒缓冲在长片上按比例不足 1px，至少画这么宽。
+constexpr int kMinBufferedPx = 12;
 
 constexpr int kTitleH = 38;
 constexpr int kFooterH = 58;
@@ -443,8 +445,25 @@ struct PlayerState {
     //   时间基准，否则重开后位置又从 0 开始、滑块依旧回弹。
     std::wstring protocol_media_url;   // 当前协议会话给出的 media URL
     double seek_offset = 0.0;          // 重开会话后画面起点（秒）
-    double play_clock_base = 0.0;      // GetCurrentTime 恒 0 时的本地推断位置
+    double play_clock_base = 0.0;      // 显示时间轴位置（秒）
     DWORD play_clock_tick = 0;
+    // 后端 GetCurrentTime 增量推进：MF 对 HLS 代理流会返回会话内秒数或原始
+    // TS 绝对时间戳。只用「两次采样之间的合理增量」推进，卡顿时 raw 不动 →
+    // 进度停住；绝对时间戳跳变时只重建基准，不把跳变量加进显示时间。
+    double last_backend_pos = -1.0;    // -1 = 开场/跳转后尚未采样
+    double last_backend_delta = 0.0;   // 诊断用：上一次采用的增量
+    double last_raw_delta = 0.0;       // 诊断用：当前原始差值（可能被拒绝）
+    int rejected_delta_count = 0;      // 诊断用：跳变/回退被拒绝次数
+    DWORD data_gate_since = 0;         // 数据闸门开始冻结的时刻（0 = 未冻结）
+    // ★ 绝对值锚定（2026-12-04 用户要求「矫正进度，保证位置准确」）：
+    //   旧实现每拍 play_clock_base += delta，卡顿/跳变被拒绝的增量永久丢失，
+    //   长时间播放会累积漂移。改为 pos = clock_at_origin + (raw - raw_origin)：
+    //   raw 可信时严格跟随后端真实位置，无累加误差；raw 跳变时重建锚点、
+    //   保持当前显示位置，不把跳变量灌进进度。
+    double raw_origin = -1.0;          // 锚点：本会话首个可信 raw
+    double clock_at_origin = 0.0;      // 锚点：对应时刻的显示位置
+    bool backend_clock_usable = false; // 是否观察到过合理增量
+    DWORD last_backend_progress_tick = 0;
     // 本地代理偶发断流时只自动重开一次，避免无限重试；换源/换集清零。
     bool error_retried = false;
     // 全屏自动隐藏控制条：WebView2 会吞掉 WM_MOUSEMOVE，不能只靠消息判断
@@ -542,6 +561,10 @@ struct PlayerState {
     double resume_pos = 0.0;
     // 自动换线进行中（浮层显示「正在切换线路…」；on_ready 清除）。
     bool switching_hint = false;
+    // 已投递但尚未执行的自动换源请求。恢复后必须撤销，避免「声音回来了
+    // 还是被之前排队的换源切走」（用户 16:35 反馈）。
+    std::string pending_switch_reason;
+    DWORD pending_switch_tick = 0;
     // 后方分片健康预判：播放中代理「前方连续就绪数据」连续为 0 的 tick 数
     // （250ms/tick）。连续 3s = 后面的分片无法加载/非常缓慢 → 不等卡住就
     // 提前换源（旧源还在播，提前量即「无缝」）。
@@ -557,6 +580,7 @@ struct PlayerState {
     // 进度条缓冲段末端（秒）：当前位置 + 前方已就绪时长（pct/100×15s）。
     // 0 = 未知。进度条上以浅色段显示「已缓冲到哪」（用户需求）。
     double buffer_end_sec = 0.0;
+    DWORD last_buffer_log_tick = 0;   // 缓冲段诊断日志节流
     // 全屏控制条 overlay 子窗口：Windows 绘制铁律是父窗永远画在子窗口之下，
     // 视频铺满后父窗画的控制条会被 video_host 盖住 → 控制条必须是更晚创建
     // 的兄弟子窗口（Z 序在上）才能浮在视频上（用户：「全屏下方有一条黑色的
@@ -1121,14 +1145,21 @@ double SafeTime(double s) {
     return (std::isfinite(s) && s > 0.0) ? s : 0.0;
 }
 
+double EffectiveDuration(const PlayerState* st);
+
+// 显示位置唯一出口。任何来源（后端 / 网页 / 本地时钟）都必须夹在 [0, 片长]：
+// 用户反馈「进度条比实际远很多」——实测截图 2:11:29 / 1:32:03，位置比片长
+// 还多 39 分钟，日志里 REBUILD pos=7964.8 而片长只有 5523。根因是 MF 在
+// HLS 代理流上偶尔把原始 TS 的**绝对时间戳**当成「会话内相对时间」返回，
+// 旧代码 seek_offset + raw 把两段直接相加，位置就此冲出片长。
 double CurrentPosition(const PlayerState* st) {
     if (!st) return 0.0;
-    if (st->web_mode) return SafeTime(st->web_state.position);
-    // chunked 代理流上 MF GetCurrentTime 恒 0；此时用本地单调时钟推断的
-    // play_clock_base，否则进度条永远停住、拖完立刻回弹（长期问题的视觉表现）。
-    const double raw = st->backend ? SafeTime(st->backend->GetPosition()) : 0.0;
-    if (raw > 0.0) return st->seek_offset + raw;
-    return SafeTime(st->play_clock_base);
+    const double raw_pos =
+        st->web_mode ? SafeTime(st->web_state.position)
+                     : SafeTime(st->play_clock_base);
+    const double dur = EffectiveDuration(st);
+    // 片长已知时绝不显示超过片长的位置（尾帧允许 0.5s 误差不被 clamp）。
+    return dur > 0.0 ? std::min(raw_pos, dur) : raw_pos;
 }
 
 // 统一取时长：后端有限正值优先，否则用 HLS 分段 #EXTINF 累加出的 hint；
@@ -1144,6 +1175,29 @@ double EffectiveDuration(const PlayerState* st) {
         if (d > 0.0) return d;
     }
     return SafeTime(st->duration_hint);
+}
+
+// 所有「换起点」路径统一重置时间基准。last_backend_pos 必须一并清掉：
+// 否则新源的绝对时间戳会被当成旧源 raw 的增量冲进播放位置。
+void ResetPlayClock(PlayerState* st, double target) {
+    if (!st) return;
+    st->seek_offset = target;
+    st->play_clock_base = target;
+    st->play_clock_tick = GetTickCount();
+    st->last_backend_pos = -1.0;
+    st->last_backend_delta = 0.0;
+    st->last_raw_delta = 0.0;
+    st->rejected_delta_count = 0;
+    st->data_gate_since = 0;
+    st->raw_origin = -1.0;             // 待首次采样建立锚点
+    st->clock_at_origin = target;
+    st->backend_clock_usable = false;
+    st->last_backend_progress_tick = st->play_clock_tick;
+    st->stall_last_pos = -1.0;
+    st->stall_ticks = 0;
+    // 换起点（seek/换源/换集/重建）：缓冲条重新起算，否则「只进不退」的
+    // 单调钳制会把旧位置的缓冲末端一直画在新位置上。
+    st->buffer_end_sec = 0.0;
 }
 
 // 本地 HLS 代理输出的 /stream.ts（chunked 或带 Range）→ MF 的
@@ -1170,9 +1224,7 @@ bool RestartProxyAt(PlayerState* st, double target) {
                static_cast<unsigned long>(GetTickCount()));
     url.replace(at, tail.size(), std::wstring(prefix) + tail);
 
-    st->seek_offset = target;
-    st->play_clock_base = target;
-    st->play_clock_tick = GetTickCount();
+    ResetPlayClock(st, target);
     st->opened_ok = st->backend->Open(st->video_host, url, {});
     if (!st->opened_ok) {
         AppendUiLog("SEEK restart open FAILED target=" +
@@ -1205,8 +1257,7 @@ void SeekTo(PlayerState* st, double seconds) {
         if (!restarted && st->backend) st->backend->Seek(target);
     } else if (st->backend) {
         st->backend->Seek(target);
-        st->play_clock_base = target;
-        st->play_clock_tick = GetTickCount();
+        ResetPlayClock(st, target);
     }
     char t[240];
     std::snprintf(t, sizeof(t),
@@ -1255,9 +1306,7 @@ bool RebuildRendererAt(PlayerState* st, double pos, int old_w, int old_h,
     }
     st->backend->Seek(pos);
     st->backend->Play();
-    st->seek_offset = pos;
-    st->play_clock_base = pos;
-    st->play_clock_tick = GetTickCount();
+    ResetPlayClock(st, pos);
     st->last_seek_tick = GetTickCount();
     st->playing = true;
     st->user_paused = false;   // 重建即继续播，暂停标记不能残留（否则后续判定全被跳过）
@@ -1273,6 +1322,32 @@ bool IsPlayingNow(const PlayerState* st) {
     if (!st) return false;
     if (st->web_mode) return st->web_state.playing;
     return st->backend && st->backend->IsPlaying();
+}
+
+// 自动换源请求统一从这里投递：同时记录 reason/tick，恢复时可撤销。
+void QueueAutoSwitch(PlayerState* st, HWND hwnd, const char* reason) {
+    if (!st || !hwnd) return;
+    const std::string r = reason ? reason : "recover";
+    st->pending_switch_reason = r;
+    st->pending_switch_tick = GetTickCount();
+    char* payload = _strdup(r.c_str());
+    if (!PostMessageW(hwnd, WM_USER + 18, 0,
+                      reinterpret_cast<LPARAM>(payload))) {
+        free(payload);
+        st->pending_switch_reason.clear();
+        st->pending_switch_tick = 0;
+    }
+}
+
+// 播放已恢复 / 用户操作 / 换起点：撤销尚未执行的自动换源，并清预判计数。
+void CancelPendingSwitch(PlayerState* st, const char* where) {
+    if (!st) return;
+    st->ahead_empty_ticks = 0;
+    if (st->pending_switch_reason.empty()) return;
+    AppendUiLog(std::string("SWITCH cancel (") + (where ? where : "recover") +
+                ") reason=" + st->pending_switch_reason);
+    st->pending_switch_reason.clear();
+    st->pending_switch_tick = 0;
 }
 
 // ── 播放卡住 / 断流 / 缓冲超时的统一自动恢复 ─────────────────────────────
@@ -1307,8 +1382,7 @@ void AutoRecoverPlayback(PlayerState* st, const char* reason) {
     if (st->sources.size() > 1 && st->source_index >= 0 &&
         st->auto_source_tried + 1 < static_cast<int>(st->sources.size())) {
         AppendUiLog(std::string("RECOVER request switch reason=") + reason);
-        PostMessageW(st->hwnd, WM_USER + 18, 0,
-                     reinterpret_cast<LPARAM>(_strdup(reason)));
+        QueueAutoSwitch(st, st->hwnd, reason);
         return;
     }
     AppendUiLog(std::string("RECOVER give_up reason=") + reason);
@@ -1447,55 +1521,72 @@ void StartSourceSpeedProbe(PlayerState* st) {
     }).detach();
 }
 
-// 自动换源选优：在候选里挑「时长匹配（已知时）且速度最快」的源；
-// 无测速数据/都不匹配时回退到顺序下一条。
+// 自动换源的时长基准：优先当前源已解析出的时长；当前源还没出画面/时长未知
+// 时用前一次自动换源保存的基准（连续换源链中间源失败时尤其重要）。
+double AutoSwitchExpectDuration(const PlayerState* st) {
+    if (!st) return 0.0;
+    const double cur = EffectiveDuration(st);
+    return cur > 0.0 ? cur : st->switch_expect_dur;
+}
+
+// 自动换源选优：时长已知的匹配源优先；时长未知的源只能在没有匹配源时
+// 兜底；时长明确不匹配的源直接排除。全部不合适返回 -1 —— 绝不顺序切到
+// 下一条来绕过时长校验（用户反馈：切到总时长差很多、疑似别的剧集的源）。
 int PickNextSource(const PlayerState* st, double expect_dur) {
+    if (!st) return -1;
     const int count = static_cast<int>(st->sources.size());
     if (count < 2 || st->source_index < 0) return -1;
     int best = -1;
-    int best_kbps = -1;
+    int best_score = -1;
+    int best_tier = 2;   // 0=时长明确匹配，1=时长未知，2=不可用
     for (int i = 0; i < count; ++i) {
         if (i == st->source_index) continue;
         const bool have_speed =
             i < static_cast<int>(st->source_speeds.size());
         const int kbps = have_speed ? st->source_speeds[i].kbps : -1;
         const double dur = have_speed ? st->source_speeds[i].dur : 0.0;
-        // 时长预检：测速已拿到该源总时长时，与换源前基准比对，
-        // 差太多（>5% 且 >60s）直接排除——不用打开才发现不是同一内容。
+        int tier = 0;
         if (expect_dur > 0.0 && dur > 0.0) {
             const double diff = std::fabs(dur - expect_dur);
+            // 同一内容的多线路时长应基本一致：差 >5% 且 >60s 视为不同内容。
             if (diff > 60.0 && diff > expect_dur * 0.05) continue;
+        } else if (expect_dur > 0.0) {
+            tier = 1;   // duration 未知：可以兜底，但排在匹配源之后
         }
-        const int score = kbps >= 0 ? kbps : 0;   // 无数据视为最慢
-        if (score > best_kbps) {
-            best_kbps = score;
+        const int score = kbps >= 0 ? kbps : 0;   // 无测速数据视为最慢
+        if (tier < best_tier || (tier == best_tier && score > best_score)) {
+            best_tier = tier;
+            best_score = score;
             best = i;
         }
     }
-    if (best < 0) best = (st->source_index + 1) % count;   // 全被排除→顺序下一个
     return best;
 }
 
-// 250ms 定时器调用：MF 在 chunked 流上 GetCurrentTime 恒 0，用本地单调时钟
-// 推进显示位置；暂停 / 网页形态不推进。否则进度条永远停在 0，用户拖完松手
-// 会看到滑块「弹回去」，这是「进度条无法拖动」最常见的视觉误判来源。
+// 250ms 定时器调用：显示位置只在「后端播放位置确实前进」时前进。
+// 之前用纯本地单调时钟，视频卡住时计时照样走（用户反馈）；直接读
+// backend->GetCurrentTime() 又会碰到 HLS 代理流上的 TS 绝对时间戳跳变
+//（旧代码 seek_offset + raw 把两段相加 → 2:11:29 / 1:32:03）。
+// 现在只采用「两次采样之间的合理增量」：卡顿时增量为 0 → 进度停住；
+// 绝对时间戳跳变 → 只重建基准，不把跳变量加进显示时间。
 void AdvancePlayClock(PlayerState* st) {
     if (!st) return;
     const DWORD now = GetTickCount();
+    const double raw_now = st->backend ? st->backend->GetPosition() : 0.0;
+    const bool raw_sane = std::isfinite(raw_now) && raw_now >= 0.0;
 
     // ── 卡住诊断（2026-11-25 用户反馈「播放一会卡住、无缓冲提示、不继续」）──
-    // 按播放进度判断（用户明确要求）：我方意图在播而显示位置不动 =
-    // 非用户操作的暂停。4s（16×250ms）→ 立刻提示「正在缓冲」；
-    // 6s（24×）→ 优先按当前源重新加载（RECOVER）；预算耗尽自动换时长
-    // 接近的源。MF WAITING/STALLED 事件路径并行保留（更快时走事件）。
+    // 按后端原始位置判断：它不动 = 数据没在流。raw 恒 0 的 chunked 流不适用
+    // 本探测（走本地兜底 + MF 事件 / 前方就绪轮询），否则会把正常播放误判为
+    // 卡住。4s（16×250ms）提示「正在缓冲」；6s（24×）原地重开。
     if (!st->web_mode && st->got_ready && st->playing && !st->user_paused &&
-        !st->dragging_progress) {
-        const double pos = CurrentPosition(st);
+        !st->dragging_progress &&
+        (st->backend_clock_usable || (raw_sane && raw_now > 0.0))) {
+        const double pos = raw_sane ? raw_now : 0.0;
         if (st->stall_last_pos >= 0.0 &&
             std::abs(pos - st->stall_last_pos) < 0.05) {
             ++st->stall_ticks;
             if (st->stall_ticks >= 16 && !st->buffering) {
-                // 4s：立即提示（不等 MF 事件——它并不总发）。
                 st->buffering = true;
                 st->buffering_tick = GetTickCount();
                 AppendUiLog("STALL hint buffering pos=" +
@@ -1514,8 +1605,7 @@ void AdvancePlayClock(PlayerState* st) {
                 return;
             }
         } else {
-            // 位置在走 = 数据在流：复位计数；顺带清掉进度判断置的缓冲提示
-            //（数据已恢复，即使 MF 没发 PLAYING 事件）。
+            // 位置在走 = 数据在流：复位计数；顺带清掉进度判断置的缓冲提示。
             st->stall_last_pos = pos;
             st->stall_ticks = 0;
             if (st->buffering) {
@@ -1524,6 +1614,8 @@ void AdvancePlayClock(PlayerState* st) {
                             std::to_string(pos));
                 InvalidateRect(st->hwnd, nullptr, FALSE);
             }
+            // 数据/声音已回来：撤销之前因 pct==0 排队的自动换源。
+            CancelPendingSwitch(st, "progress-resumed");
         }
     } else {
         st->stall_last_pos = -1.0;
@@ -1532,25 +1624,118 @@ void AdvancePlayClock(PlayerState* st) {
 
     // ★ 只有「真正出画面之后」才推进度：MF 在 Open() 后立刻 IsPlaying() 就为真，
     //   但首帧可能还没到（解析/缓冲中），旧逻辑会让进度条在 00:00/--:-- 时就
-    //   自己往前跑（用户反馈「还没有正式播放，播放的进度不应该走」）。
-    //   buffering 时同样冻结：本地时钟在 MF 无数据时若继续走，进度条会
-    //   「直接跑到头」（2026-11-25 用户反馈），且会掩盖真实卡死。
+    //   自己往前跑。buffering 时同样冻结。
     if (st->play_clock_tick == 0 || st->web_mode || !st->got_ready ||
         !IsPlayingNow(st) || st->buffering) {
         st->play_clock_tick = now;
         return;
     }
-    const double raw = st->backend ? SafeTime(st->backend->GetPosition()) : 0.0;
-    if (raw > 0.0) {
-        st->play_clock_base = st->seek_offset + raw;
-    } else {
-        const double elapsed =
-            static_cast<double>(now - st->play_clock_tick) / 1000.0;
-        st->play_clock_base += std::max(0.0, std::min(elapsed, 1.0));
-        const double dur = EffectiveDuration(st);
-        if (dur > 0.0)
-            st->play_clock_base = std::min(st->play_clock_base, dur);
+    const double elapsed =
+        std::max(0.0, std::min(static_cast<double>(now - st->play_clock_tick) /
+                                   1000.0,
+                               1.0));
+    const double dur = EffectiveDuration(st);
+    auto clamp_pos = [st, dur]() {
+        if (dur > 0.0) st->play_clock_base = std::min(st->play_clock_base, dur);
+        if (st->play_clock_base < 0.0) st->play_clock_base = 0.0;
+    };
+
+    if (!st->backend || !raw_sane) {
+        st->play_clock_tick = now;
+        return;
     }
+    // ★ 数据闸门（2026-11-27 16:35 日志实证）：MF 的 presentation clock
+    //   在画面冻结时仍可能继续走，raw 增量因此不是可靠进度。协议代理明确
+    //   报告「前方 0 缓冲」时，即使 raw 在涨也冻结显示位置，等数据恢复。
+    //   pct=-1（未知协议/旧插件）不冻结，保持兼容性。
+    if (st->proto_session && st->buffer_percent == 0 &&
+        st->buffer_end_sec <= CurrentPosition(st) + 0.5) {
+        st->last_raw_delta = 0.0;
+        st->play_clock_tick = now;
+        // ★ 2026-12-02 逃生阀：冻结只能用于「画面真卡住时别让时间空跑」，
+        //   不能变成永久锁死。真机 13:59:45-14:20 冻了 20 分钟（HLS 缓存被
+        //   误逐出、代理自愈死循环）。3s 仍无数据就主动重建当前源。
+        //   流畅优先：HLS 侧缓存逐出已重构（不再凿洞），正常播放不应触发；
+        //   这里只是最后兜底，且一次恢复周期只做一次，避免和 STALL / 缓冲
+        //   超时预算互相抢。
+        if (st->data_gate_since == 0) st->data_gate_since = now;
+        else if (now - st->data_gate_since > 3000) {
+            st->data_gate_since = 0;
+            if (!st->buffering && !st->error_retried) {
+                AppendUiLog(std::string("DATA-GATE frozen 3s -> recover pos=") +
+                            std::to_string(CurrentPosition(st)));
+                AutoRecoverPlayback(st, "data-gate-frozen");
+            }
+        }
+        return;
+    }
+    st->data_gate_since = 0;   // 数据已恢复：撤销冻结计时
+    // 老式 chunked 流：GetCurrentTime 恒 0，拿不到增量。保留本地兜底，
+    // 但代理明确报告「前方 0 缓冲」（pct==0）时冻结，避免网络卡顿空跑。
+    if (!st->backend_clock_usable && raw_now <= 0.0) {
+        if (st->buffer_percent != 0) st->play_clock_base += elapsed;
+        clamp_pos();
+        st->play_clock_tick = now;
+        return;
+    }
+    // 换源 / 跳转 / 首帧后：建立绝对锚点，不推进。
+    // ★ 2026-12-04 进度矫正：MF 对本地代理流可能返回两种 raw 语义——
+    //   ① 会话内时间（从 0 开始，seek 后重开会话时常见）；
+    //   ② 媒体时间（接近 seek 目标，但可能已回退到更早的关键帧）。
+    //   旧实现一律按 ① 处理（pos 从拖动目标起算），② 场景就会多出
+    //   「关键帧回退」那一段（真机 1418.8 vs 1406.6，差 12.2s），用户看到
+    //   进度条比实际画面超前。这里用「raw 明显 >1s 且与目标接近」识别 ②，
+    //   直接把显示位置校正到 raw，保证进度条反映实际画面位置。
+    if (st->raw_origin < 0.0) {
+        if (raw_now <= 1.0 && st->play_clock_base > 5.0) {
+            // raw 太小：新会话可能从 0 起算，等它涨过 1s 再判断，避免把
+            // 「会话第 0 秒」误当成媒体第 0 秒。
+            st->last_backend_pos = raw_now;
+            st->play_clock_tick = now;
+            return;
+        }
+        st->last_backend_pos = raw_now;
+        st->raw_origin = raw_now;
+        st->clock_at_origin = st->play_clock_base;
+        if (raw_now > 1.0 &&
+            std::abs(raw_now - st->play_clock_base) < 30.0) {
+            st->play_clock_base = raw_now;      // ② 媒体时间：校正关键帧回退
+            st->clock_at_origin = raw_now;
+        }
+        st->last_backend_delta = 0.0;
+        st->play_clock_tick = now;
+        return;
+    }
+    const double delta = raw_now - st->last_backend_pos;
+    st->last_raw_delta = delta;
+    // 单次最大可信增量：正常 250ms 一拍约 0.25s，给 3 倍余量；
+    // 超过就当作 TS 绝对时间戳跳变/回退，只重建基准。
+    const double max_delta =
+        std::min(2.0, std::max(0.75, elapsed * 3.0 + 0.25));
+    if (delta >= 0.0 && delta <= max_delta) {
+        // ★ 绝对值锚定：严格跟随后端真实位置，卡顿被拒绝的增量不会累积成
+        //   漂移。raw 停住时 pos 自然停住；raw 恢复后立刻回到正确位置。
+        if (st->raw_origin >= 0.0) {
+            st->play_clock_base =
+                st->clock_at_origin + (raw_now - st->raw_origin);
+        } else {
+            st->play_clock_base += delta;   // 兜底（理论上不会走到）
+        }
+        st->last_backend_delta = delta;
+        if (delta > 0.0) {
+            st->backend_clock_usable = true;
+            st->last_backend_progress_tick = now;
+        }
+        clamp_pos();
+    } else {
+        // 卡住（delta==0 已在上面处理）、回退或跳变：重建锚点，保持当前
+        // 显示位置不变，绝不把跳变量灌进进度。
+        st->raw_origin = raw_now;
+        st->clock_at_origin = st->play_clock_base;
+        st->last_backend_delta = 0.0;
+        if (delta < -0.05 || delta > max_delta) ++st->rejected_delta_count;
+    }
+    st->last_backend_pos = raw_now;
     st->play_clock_tick = now;
 }
 
@@ -2042,19 +2227,22 @@ void PaintFooterControls(PlayerState* st, HDC dc) {
     const int span = st->progress.right - st->progress.left;
     if (span > 0) {
         // 已缓冲段（浅色，位于已播填充之后）：预加载的缓冲进度（用户需求）。
+        // 缓冲可能只有几十秒，在 1.5 小时的片子上按比例不足 1px —— 给一个
+        // 最小可见宽度，保证用户总能在进度条里看到「缓冲到哪」。
+        const int fill_w = static_cast<int>(span * ratio);
         if (dur > 0.0 && st->buffer_end_sec > pos + 0.5) {
             const double buffered_ratio = std::min(
                 1.0, std::max(0.0, st->buffer_end_sec / dur));
-            const int fill_w0 = static_cast<int>(span * ratio);
-            const int buf_w = static_cast<int>(span * buffered_ratio);
-            if (buf_w > fill_w0) {
+            const int buf_w = std::min(
+                span, std::max(static_cast<int>(span * buffered_ratio),
+                               fill_w + kMinBufferedPx));
+            if (buf_w > fill_w) {
                 RECT buf = st->progress;
-                buf.left = st->progress.left + fill_w0;
+                buf.left = st->progress.left + fill_w;
                 buf.right = st->progress.left + buf_w;
                 theme::DrawRoundedBox(dc, buf, kVidBuffered, CLR_INVALID, 3);
             }
         }
-        const int fill_w = static_cast<int>(span * ratio);
         if (dur > 0.0 && fill_w > 0) {
             RECT fill = st->progress;
             fill.right = fill.left + fill_w;
@@ -2575,17 +2763,25 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (st->got_ready &&
                         GetTickCount() - st->last_switch_tick < 12000)
                         return 0;
-                    st->last_switch_tick = GetTickCount();
-                    ++st->auto_source_tried;
-                    const int next =
-                        (st->source_index + 1) %
-                        static_cast<int>(st->sources.size());
-                    AppendUiLog("AUTO next source #" +
-                                std::to_string(next + 1) + " " +
-                                core::WideToUtf8(st->sources[next].name));
-                    OpenSourceAt(st, next);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
+                    const double expect = AutoSwitchExpectDuration(st);
+                    const int next = PickNextSource(st, expect);
+                    if (next >= 0 && next != st->source_index) {
+                        st->last_switch_tick = GetTickCount();
+                        ++st->auto_source_tried;
+                        // 后续新源首帧拿到时长时继续沿用这个基准校验。
+                        st->switch_expect_dur = expect;
+                        st->switch_manual = false;
+                        AppendUiLog("AUTO next source #" +
+                                    std::to_string(next + 1) + " " +
+                                    core::WideToUtf8(st->sources[next].name) +
+                                    " expect_dur=" + std::to_string(expect));
+                        OpenSourceAt(st, next);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    AppendUiLog("AUTO skip resolve-fail switch: no "
+                                "duration-compatible source expect_dur=" +
+                                std::to_string(expect));
                 }
                 // 所有解析接口都失败：官方网页线路直接在播放窗内加载网页播放，
                 // 不再只显示「播放失败」。（直链媒体 / 无工厂时返回 false）
@@ -2613,6 +2809,12 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            // ★ 2026-12-04 用户反馈「视频窗口关闭时不应该隐藏鼠标指针」：
+            //   全屏隐藏用的是全局 ShowCursor(FALSE)（引用计数）。若在全屏
+            //   隐藏态直接点关闭/Alt+F4，不会走 ToggleFullscreen 的退出分支，
+            //   计数永远停在 -1，整个系统的鼠标指针都被隐藏。销毁前必须配对
+            //   恢复；SetCursorHidden 内部有状态位保护，未隐藏时调用无副作用。
+            if (st) SetCursorHidden(st, false);
             // 关闭时记住位置/大小。GetWindowPlacement 的 rcNormalPosition 是
             // 「还原态」矩形，全屏/最大化时保存的也仍是上次的窗口位置。
             SaveVideoWindowPlacement(hwnd);
@@ -2752,6 +2954,23 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateRect(hwnd, &st->footer, FALSE);
             }
             return 0;
+        case WM_USER + 20: {  // 协议会话 END/ERROR：UI 交还 session 引用
+            // 监控线程独占 Close；这里只负责让 UI 不再持有悬空指针。
+            // ★ 必须校验 session 是否仍是当前会话：WM_USER+3 的自动换源可能
+            //   已经开启了新会话，此时绝不能误取消新会话的 proto_cancel。
+            ProtocolSession* ended = reinterpret_cast<ProtocolSession*>(lp);
+            if (st && ended && st->proto_session == ended) {
+                AppendUiLog(
+                    "PROTO session released session=" +
+                    std::to_string(reinterpret_cast<uintptr_t>(ended)));
+                st->proto_session = nullptr;
+                if (st->proto_cancel) {
+                    st->proto_cancel->cancelled = true;
+                    st->proto_cancel.reset();
+                }
+            }
+            return 0;
+        }
         case WM_USER + 16:  // 缓冲开始（MF WAITING / STALLED）
             // ★ 用户主动暂停时 MF 同样会发 WAITING（暂停=不再读流），这不是
             //   卡住。若照单全收，10s 后就会触发「缓冲超时恢复」重建并自动
@@ -2772,6 +2991,8 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 std::to_string(CurrentPosition(st)));
                 st->buffering = false;
                 InvalidateRect(hwnd, nullptr, FALSE);   // 清浮层
+                // MF 已报 PLAYING：之前排队的预判换源作废。
+                CancelPendingSwitch(st, "mf-playing");
             }
             return 0;
         case WM_USER + 18: {  // AutoRecover 请求自动换下一条源（带时长校验）
@@ -2779,6 +3000,26 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (lp) {
                 reason = reinterpret_cast<const char*>(lp);
                 free(reinterpret_cast<void*>(lp));
+            }
+            // ★ 执行前复核：排队期间若数据/声音已恢复（或请求已过期），
+            //   直接撤销，不再换源（用户 16:35 反馈「过去了还换源」）。
+            if (st && !st->pending_switch_reason.empty()) {
+                const bool recovered =
+                    !st->buffering && st->buffer_percent > 0 &&
+                    st->buffer_end_sec > CurrentPosition(st) + 0.5;
+                const bool stale =
+                    GetTickCount() - st->pending_switch_tick > 30000;
+                if (recovered || stale) {
+                    AppendUiLog(std::string("SWITCH skip (") +
+                                (recovered ? "recovered" : "stale") +
+                                ") reason=" + reason);
+                    CancelPendingSwitch(st, recovered ? "dispatch-recovered"
+                                                      : "dispatch-stale");
+                    return 0;
+                }
+                // 请求有效：消费掉，后续跳过/成功都不应重复触发。
+                st->pending_switch_reason.clear();
+                st->pending_switch_tick = 0;
             }
             if (st && st->sources.size() > 1 && st->source_index >= 0 &&
                 st->auto_source_tried + 1 <
@@ -2870,9 +3111,7 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         free(reinterpret_cast<void*>(lp));
                         lp = 0;   // 下面的正常路径不要二次 free
                     }
-                    st->seek_offset = 0.0;
-                    st->play_clock_base = 0.0;
-                    st->play_clock_tick = GetTickCount();
+                    ResetPlayClock(st, 0.0);
                     st->opened_ok = st->backend->Open(
                         st->video_host, st->protocol_media_url, {});
                     if (st->opened_ok) {
@@ -2951,17 +3190,24 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (st->got_ready &&
                         GetTickCount() - st->last_switch_tick < 12000)
                         return 0;
-                    st->last_switch_tick = GetTickCount();
-                    ++st->auto_source_tried;
-                    const int next =
-                        (st->source_index + 1) %
-                        static_cast<int>(st->sources.size());
-                    AppendUiLog("AUTO next source after play error #" +
-                                std::to_string(next + 1) + " " +
-                                core::WideToUtf8(st->sources[next].name));
-                    OpenSourceAt(st, next);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
+                    const double expect = AutoSwitchExpectDuration(st);
+                    const int next = PickNextSource(st, expect);
+                    if (next >= 0 && next != st->source_index) {
+                        st->last_switch_tick = GetTickCount();
+                        ++st->auto_source_tried;
+                        st->switch_expect_dur = expect;
+                        st->switch_manual = false;
+                        AppendUiLog("AUTO next source after play error #" +
+                                    std::to_string(next + 1) + " " +
+                                    core::WideToUtf8(st->sources[next].name) +
+                                    " expect_dur=" + std::to_string(expect));
+                        OpenSourceAt(st, next);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    AppendUiLog("AUTO skip play-error switch: no "
+                                "duration-compatible source expect_dur=" +
+                                std::to_string(expect));
                 }
                 // 网页线路解析/代理播放失败：同样回退到内嵌网页播放。
                 if (TryStartWebFallback(st)) {
@@ -3271,21 +3517,22 @@ case WM_PAINT: {
                 if (span > 0) {
                     // 已缓冲段（浅色，位于已播填充之后）：显示预加载的
                     // 缓冲到哪了（用户需求「预加载的缓冲要在进度条中看到」）。
+                    // 短缓冲在长片上按比例不足 1px → 给最小可见宽度。
+                    const int fill_w = static_cast<int>(span * ratio);
                     if (dur > 0.0 && st->buffer_end_sec > pos + 0.5) {
                         const double buffered_ratio = std::min(
                             1.0, std::max(0.0, st->buffer_end_sec / dur));
-                        const int fill_w0 = static_cast<int>(span * ratio);
-                        const int buf_w =
-                            static_cast<int>(span * buffered_ratio);
-                        if (buf_w > fill_w0) {
+                        const int buf_w = std::min(
+                            span, std::max(static_cast<int>(span * buffered_ratio),
+                                           fill_w + kMinBufferedPx));
+                        if (buf_w > fill_w) {
                             RECT buf = st->progress;
-                            buf.left = st->progress.left + fill_w0;
+                            buf.left = st->progress.left + fill_w;
                             buf.right = st->progress.left + buf_w;
                             theme::DrawRoundedBox(dc, buf, kVidBuffered,
                                                   CLR_INVALID, 3);
                         }
                     }
-                    const int fill_w = static_cast<int>(span * ratio);
                     if (dur > 0.0 && fill_w > 0) {
                         RECT fill = st->progress;
                         fill.right = fill.left + fill_w;
@@ -3773,16 +4020,55 @@ case WM_PAINT: {
                 if (st->proto_session) {
                     const int pct =
                         VideoProtocolRegistry::PollBuffering(st->proto_session);
-                    if (st->buffering) st->buffer_percent = pct;
+                    // 始终刷新：位置推进的本地兜底要用 pct==0 判断「代理无数据」，
+                    // 不能只在 buffering 浮层出现时才记（否则永远是旧值）。
+                    st->buffer_percent = pct;
                     // 进度条缓冲段用「前方连续就绪秒数」（poll_buffered）：
                     // 15s 百分比目标在长片上只有几像素，看不出预加载进度。
                     const int buffered_sec =
                         VideoProtocolRegistry::PollBuffered(st->proto_session);
                     if (buffered_sec > 0) {
-                        st->buffer_end_sec =
-                            CurrentPosition(st) + buffered_sec;
-                    } else {
-                        st->buffer_end_sec = 0.0;
+                        const double pos_now = CurrentPosition(st);
+                        const double candidate = pos_now + buffered_sec;
+                        // ★ 2026-12-02「缓冲条只进不退」（用户：理论上只能往前，
+                        //   不会往后）：
+                        //   · 播放推进时 ahead_sec 在 cap 附近有 ±几秒统计噪声，
+                        //     叠加 pos 前进会让 end 小幅回退；
+                        //   · 暂停/重连瞬间代理可能上报 0，旧代码直接把 end 清零。
+                        //   这里只在候选值更大时推进；只有「播放位置越过缓冲末端」
+                        //   （seek/重建/数据耗尽）才允许重新起算，避免缓冲条抖动。
+                        if (pos_now > st->buffer_end_sec + 1.0) {
+                            st->buffer_end_sec = candidate;   // seek/重建后重新起算
+                        } else if (candidate > st->buffer_end_sec) {
+                            st->buffer_end_sec = candidate;   // 正常推进：只增不减
+                        }
+                    }
+                    // buffered_sec<=0 时保留旧值：瞬时归零不擦掉已画出的缓冲段，
+                    // 真正失效由上面的「位置越过末端」或 seek/换源重置处理。
+                    // 缓冲段诊断（2s 节流）：确认进度条浅色段的数据来源。
+                    {
+                        const DWORD tick = GetTickCount();
+                        if (tick - st->last_buffer_log_tick > 2000) {
+                            st->last_buffer_log_tick = tick;
+                            // 代理实际服务分片起点：用于核对「进度条位置 vs
+                            // 实际画面位置」（seek 后 MF 回退关键帧的诊断）。
+                            const double served_pos =
+                                VideoProtocolRegistry::PollServedPos(
+                                    st->proto_session);
+                            char t[288];
+                            std::snprintf(
+                                t, sizeof(t),
+                                "BUFFER_UI pct=%d ahead_sec=%d "
+                                "pos=%.1f end=%.1f dur=%.1f "
+                                "raw=%.1f delta=%.2f rawdelta=%.2f "
+                                "rej=%d clk=%d served=%.1f",
+                                pct, buffered_sec, CurrentPosition(st),
+                                st->buffer_end_sec, EffectiveDuration(st),
+                                st->last_backend_pos, st->last_backend_delta,
+                                st->last_raw_delta, st->rejected_delta_count,
+                                st->backend_clock_usable ? 1 : 0, served_pos);
+                            AppendUiLog(t);
+                        }
                     }
                     // ── 后方分片健康预判（预加载后面的片，发现后面无法
                     //    加载/非常缓慢就预判，直接换源）──正常边播边下前方
@@ -3807,9 +4093,8 @@ case WM_PAINT: {
                                     "PREDICT ahead-empty 5s -> preemptive "
                                     "switch pos=" +
                                     std::to_string(CurrentPosition(st)));
-                                PostMessageW(hwnd, WM_USER + 18, 0,
-                                             reinterpret_cast<LPARAM>(_strdup(
-                                                 "predict-ahead-empty")));
+                                QueueAutoSwitch(st, hwnd,
+                                                "predict-ahead-empty");
                                 InvalidateRect(hwnd, nullptr, FALSE);
                             }
                         } else if (pct > 0) {
@@ -4188,15 +4473,37 @@ void StartHlsConcat(PlayerState* st, const VideoPlayerSource& src) {
 
 void SwitchSource(PlayerState* st);
 
-// 关闭协议插件会话（换线路 / 关窗时调用）：置取消标记让监控线程退出，
-// 再销毁会话（VPClose 内部 join 全部线程）。
+// 关闭协议插件会话（换线路 / 关窗时调用）。
+// ★ 2026-11-27 P1：这里**不能**再同步调用 VideoProtocolRegistry::Close。
+//   HLS 的 VPClose 会串行 join 8 个下载 worker，其中任意一个或多个可能正卡在
+//   HttpGet() 里等网络；UI 线程 join 它们就表现为整个播放器无响应（真机日志
+//   停在 "SOURCE resume ... -> 5"，之后没有 PROTO / PLAYBACK open）。
+//   现在改成：UI 只置 cancelled 并交出 proto_session 引用；真正的 Close 交给
+//   轮询线程在确认退出后执行（会话由轮询线程独占，避免双重 Close / 悬空读）。
 void CloseProtocolSession(PlayerState* st) {
-    if (st->proto_cancel) st->proto_cancel->cancelled = true;
-    st->proto_cancel.reset();
-    if (st->proto_session) {
-        VideoProtocolRegistry::Close(st->proto_session);
-        st->proto_session = nullptr;
+    if (!st) return;
+    if (st->proto_cancel) {
+        st->proto_cancel->cancelled = true;
+        st->proto_cancel.reset();
     }
+    if (st->proto_session) {
+        AppendUiLog(std::string("PROTO close dispatched (async) session=") +
+                    std::to_string(reinterpret_cast<uintptr_t>(st->proto_session)));
+        st->proto_session = nullptr;   // 监控线程稍后关闭，UI 不再触碰
+    }
+}
+
+// 关闭未被 StartProtocolPlayback 接管的临时协议会话（如 WEB 解析出远端 m3u8
+// 后另开的 HLS 会话、播放打开失败时的清理）。同样必须异步，理由同上。
+void CloseProtocolSessionDetached(ProtocolSession*& session, const char* tag) {
+    if (!session) return;
+    ProtocolSession* doomed = session;
+    session = nullptr;
+    AppendUiLog(std::string("PROTO close detached (") + (tag ? tag : "temp") +
+                ") session=" + std::to_string(reinterpret_cast<uintptr_t>(doomed)));
+    std::thread([doomed]() mutable {
+        VideoProtocolRegistry::Close(doomed);
+    }).detach();
 }
 
 // 把影视仓配置里的 parses 序列化成协议插件 options（UTF-16 JSON 字符串）。
@@ -4298,9 +4605,7 @@ bool StartProtocolPlayback(PlayerState* st, ProtocolSession* session,
     // 记下代理给出的 media URL：拖动进度条时用它构造 /s/<秒>/stream.ts
     // 重开会话（NeedsRestartSeek / RestartProxyAt）。
     st->protocol_media_url = media_url;
-    st->seek_offset = 0.0;
-    st->play_clock_base = 0.0;
-    st->play_clock_tick = GetTickCount();
+    ResetPlayClock(st, 0.0);
     st->error_retried = false;
     st->opened_ok = st->backend &&
                     st->backend->Open(st->video_host, media_url, {});
@@ -4325,27 +4630,51 @@ bool StartProtocolPlayback(PlayerState* st, ProtocolSession* session,
     //   这个探测现在没有任何用途，只留下破坏性，故整块移除。
     AppendUiLog("PLAYBACK protocol ready (range probe disabled)");
     // 监控线程只持 weak_ptr 取消标记与 hwnd，不碰 PlayerState 裸指针。
+    // ★ 2026-11-27 P1：本线程现在是协议会话的唯一所有者。无论因换源取消、
+    //   播放结束还是错误退出，都由这里调用 VideoProtocolRegistry::Close，
+    //   UI 线程绝不 join HLS 下载线程（详见 CloseProtocolSession 注释）。
     st->proto_cancel = std::make_shared<ProtoCancel>();
     std::weak_ptr<ProtoCancel> weak = st->proto_cancel;
     const HWND hwnd = st->hwnd;
     std::thread([weak, hwnd, session]() {
+        bool session_released_to_ui = false;
         for (;;) {
             Sleep(250);
             auto alive = weak.lock();
-            if (!alive || alive->cancelled) return;
+            if (!alive || alive->cancelled) break;
             std::wstring err;
             const int state = VideoProtocolRegistry::Poll(session, &err);
             if (state == VP_POLL_END) {
                 PostMessageW(hwnd, WM_USER + 3, 0, 0);
-                return;
+                session_released_to_ui = true;
+                break;
             }
             if (state == VP_POLL_ERROR) {
                 PostMessageW(hwnd, WM_USER + 9, 0,
                              reinterpret_cast<LPARAM>(_strdup(
                                  core::WideToUtf8(err).c_str())));
-                return;
+                session_released_to_ui = true;
+                break;
             }
         }
+        if (session_released_to_ui) {
+            // END/ERROR 先通知 UI。WM_USER+20 到达时 UI 会交还 proto_session
+            // 引用并置 cancelled；monitor 等到那一刻再 Close，避免 UI 定时器
+            // 在消息处理间隙读到已释放的 session。
+            // 若窗口已经销毁（PostMessage 失败），没有 UI 会再碰它，直接收掉。
+            if (!PostMessageW(hwnd, WM_USER + 20, 0,
+                              reinterpret_cast<LPARAM>(session))) {
+                session_released_to_ui = false;
+            } else {
+                for (;;) {
+                    auto alive = weak.lock();
+                    if (!alive || alive->cancelled || !IsWindow(hwnd)) break;
+                    Sleep(250);
+                }
+            }
+        }
+        ProtocolSession* doomed = session;
+        VideoProtocolRegistry::Close(doomed);
     }).detach();
     InvalidateRect(st->hwnd, nullptr, FALSE);
     return true;
@@ -4558,10 +4887,17 @@ void OpenSourceAt(PlayerState* st, int index) {
     // 置 false 并重算 source_index，不会误触发。
     // ★ 进度基准存 resume_pos：连续换源链（时长校验再换）中中间源还没播出
     //   进度、play_clock_base 已被清 0，只看即时位置会丢基准 → 从头开始。
-    if (index != st->source_index && st->start_applied) {
-        const double pos = CurrentPosition(st);
-        if (pos > 3.0) st->resume_pos = pos;   // 正常播放中：刷新基准
-        if (st->resume_pos > 3.0) {            // 连续换源：沿用上次基准
+    // ★★ 2026-11-27 回归修复：换源续播不能只看 start_applied。连续换源链里
+    //   中间源若还没出画面就卡住/失败（buffer-timeout），start_applied 会是
+    //   false，旧条件直接跳过 → resume_pos 基准丢失 → 后续换源从头播。
+    //   现在：先在当前源正常播过（start_applied）时用即时位置刷新基准；
+    //   随后只要 resume_pos 有效就写入 pending（不再依赖 start_applied）。
+    if (index != st->source_index) {
+        if (st->start_applied) {
+            const double pos = CurrentPosition(st);
+            if (pos > 3.0) st->resume_pos = pos;   // 正常播放中：刷新基准
+        }
+        if (st->resume_pos > 3.0) {                // 连续换源：沿用已存基准
             st->pending_start_ms =
                 static_cast<int>(st->resume_pos * 1000.0);
             st->start_applied = false;
@@ -4636,22 +4972,25 @@ void OpenSourceAt(PlayerState* st, int index) {
     // 换集/换线路：清掉上一轮的代理 URL 与时间基准，避免对本地 ts /
     // 直链也误用「按起点重启会话」。StartProtocolPlayback 会重新设置。
     st->protocol_media_url.clear();
-    st->seek_offset = 0.0;
-    st->play_clock_base = 0.0;
-    st->play_clock_tick = GetTickCount();
+    ResetPlayClock(st, 0.0);
     st->error_retried = false;
     st->video_w = 0;          // 换集/换线路：重新探测显示比例，别套用上一部片
     st->video_h = 0;
     // HLS：独立探测一次总时长（协议插件 / 直连都不会走拼接线程的时长回传）。
     if (LooksLikeHlsUrl(src.url))
         ProbeHlsDuration(st->hwnd, src.url, st->open_headers, st->open_serial);
-    CloseProtocolSession(st);   // 换线路：先收掉上一条线路的协议会话
+    AppendUiLog("SWITCH close protocol begin from line " +
+                std::to_string(st->source_index));
+    CloseProtocolSession(st);   // 换线路：异步收掉上一条线路的协议会话
+    AppendUiLog("SWITCH close protocol dispatched");
     // 切换源全程保持渲染子窗口隐藏：旧 MF 引擎在「可见」状态下被 Close() 拆掉，
     // video_host（STATIC 默认背景）会闪一下灰底，整片视频区都跟着闪，看起来就是
     // 「整个窗口闪烁」。正确做法是拆旧引擎、开新引擎时都保持隐藏，等 on_ready
     // （首帧就绪，WM_USER+1）再把子窗口放出来——那时 MF 已有画面，无灰闪。
     if (st->video_host) ShowWindow(st->video_host, SW_HIDE);
+    AppendUiLog("SWITCH backend close begin");
     if (st->backend) st->backend->Close();
+    AppendUiLog("SWITCH backend close done");
 
     // ---- 数据接口快速通道：返回 JSON 的选集地址 ----
     // 6huo 这类「预告片」源的选集地址是 ?view=api&mode=download-data，
@@ -4704,8 +5043,11 @@ void OpenSourceAt(PlayerState* st, int index) {
                 ref = core::Utf8ToWide(h.second);
         }
         const std::wstring options = BuildProtocolOptions(st);
+        AppendUiLog("SWITCH protocol open begin");
         ProtocolSession* session = VideoProtocolRegistry::Instance().Open(
             src.url, ua, ref, 8000, options, &media_url);
+        AppendUiLog("SWITCH protocol open done session=" +
+                    std::to_string(reinterpret_cast<uintptr_t>(session)));
         if (session) {
             // WEB 协议常把分享页解析成「远程 m3u8」。直接把这个 m3u8 交给 MF：
             // 多数机器没有 HLS 媒体源 → 播放失败 → 回退内嵌网页（站点自带控制条
@@ -4727,8 +5069,8 @@ void OpenSourceAt(PlayerState* st, int index) {
                     play_session = hls_session;
                     play_media = hls_media;
                 } else if (hls_session) {
-                    VideoProtocolRegistry::Close(hls_session);
-                    hls_session = nullptr;
+                    CloseProtocolSessionDetached(hls_session,
+                                                 "hls-open-no-media");
                 }
             }
             AppendUiLog(
@@ -4740,14 +5082,15 @@ void OpenSourceAt(PlayerState* st, int index) {
                 " hls_session=" + (hls_session ? "1" : "0"));
             if (StartProtocolPlayback(st, play_session, play_media)) {
                 if (play_session != session)
-                    VideoProtocolRegistry::Close(session);  // WEB 会话已不需要
+                    CloseProtocolSessionDetached(session,
+                                                 "web-replaced-by-hls");
                 if (remote_hls)
                     ProbeHlsDuration(st->hwnd, media_url, st->open_headers,
                                      st->open_serial);
                 return;
             }
-            if (hls_session) VideoProtocolRegistry::Close(hls_session);
-            VideoProtocolRegistry::Close(session);
+            CloseProtocolSessionDetached(hls_session, "playback-open-fail-hls");
+            CloseProtocolSessionDetached(session, "playback-open-fail-web");
         }
     }
 

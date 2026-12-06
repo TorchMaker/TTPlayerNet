@@ -169,6 +169,14 @@ int VideoProtocolRegistry::PollBuffered(ProtocolSession* s) {
         reinterpret_cast<VPSession*>(s->handle));
 }
 
+double VideoProtocolRegistry::PollServedPos(ProtocolSession* s) {
+    if (!s || !s->proto || !s->handle) return -1.0;
+    // 旧协议 DLL 不认识此字段（宿主 api{} 初始化为 0）→ 安全回退 -1。
+    if (!s->proto->api.poll_served_pos) return -1.0;
+    return s->proto->api.poll_served_pos(
+        reinterpret_cast<VPSession*>(s->handle));
+}
+
 void VideoProtocolRegistry::Close(ProtocolSession*& s) {
     if (!s) return;
     if (s->proto && s->handle) {

@@ -600,6 +600,7 @@ struct Segment {
     double duration = 0.0;
     std::atomic<int> state{0};     // 0 待取 1 下载中 2 就绪 3 失败
     int tries = 0;
+    std::atomic<int> heal_count{0}; // 缓存逐出自愈次数：防止「下载成功→被逐出」无限循环
     std::uint64_t size = 0;        // 探测出的原始分片大小（0 未知）
     // 该分片生效的 EXT-X-KEY 快照（解析时记录，支持直播刷新时的 key 轮换）
     std::string key_uri;           // 绝对 key 地址；空 = 明文
@@ -610,25 +611,75 @@ struct Segment {
 // 明文分片缓存（进程内，跨会话共用 index 命名空间，VPOpen 时清空）。
 std::mutex g_cache_mtx;
 std::map<int, std::shared_ptr<std::vector<std::uint8_t>>> g_cache;
-// 点播一集通常 400~600 个分片（6s/片 ≈ 40~60 分钟）：96 个的窗口播到
-// 中段就把早期分片全部逐出，回看/续读时 state=2 却拿不到数据 → 30s 干等
-// → 断流卡住（真机日志 SEG_WAIT 超时 state=2）。容量提到 384，并配合
-// WaitSegReady 的 state 自愈（见下）双保险。
-constexpr size_t kCacheMaxSegments = 384;
+// ★ 持续缓冲水位（2026-11-27 用户需求「播放时一直缓冲、缓冲更多，网络卡顿
+//   也能正常播」）。旧实现两个缺陷：
+//   ① 下载线程按 index 从小到大下载、缓存满逐出最早片 → 下载快于播放时，
+//      缓存里全是「很远的未来分片」，播放前沿附近的片反被逐出，
+//      AheadReadySeconds 断流=0（下载越快缓冲显示越少，悖论）。
+//   ② 固定 384 片（≈38min）对长片偏小。
+//   现在：下载窗口领先播放前沿 kPrefetchWindow 片（≈60min），缓存逐出
+//   **优先删播放前沿之前的片**（已播过），保证前沿之后始终有满水位缓冲。
+constexpr int kPrefetchWindow = 600;             // 领先播放前沿 ≈60 分钟
+constexpr size_t kCacheSoftMax = 768;            // 软上限：优先回收前沿之前的已播片
+constexpr size_t kCacheHardMax = 1536;           // 硬上限：只有到极限才裁剪远未来片
+// ★ 流畅优先（2026-12-02）：缓存可以临时超限，但绝不能在播放前沿之后凿洞。
+//   旧实现每下载一片就删一片「最大 index」，当本片恰好是最大时改删前一片——
+//   那可能正是 MF 马上要读的片，导致 AheadReadySeconds 连续段在洞处断开，
+//   ahead_sec 断崖下跌（真机 264→0 仅 30s，pos 才走 30s），随后 pct=0 →
+//   宿主数据闸门冻结 → 重建 → 回退。宁可多占一点内存，也要保持前沿连续。
+// 进程内最小播放前沿（多会话共享缓存时取最小，避免误删别的会话要用的片）。
+std::atomic<int> g_play_frontier{-1};
+// 缓存代次：换源时旧会话可能还在后台下载。VPOpen 会递增代次，旧会话的
+// CachePut/CacheGet 全部丢弃，避免它的迟到分片污染新会话缓存。
+std::atomic<std::uint64_t> g_cache_epoch{0};
 
 void CacheReset() {
     std::lock_guard<std::mutex> lk(g_cache_mtx);
     g_cache.clear();
+    g_play_frontier.store(-1);
+    g_cache_epoch.fetch_add(1);
 }
 
-void CachePut(int index, std::shared_ptr<std::vector<std::uint8_t>> data) {
+void CachePut(int index, std::shared_ptr<std::vector<std::uint8_t>> data,
+              std::uint64_t epoch) {
     std::lock_guard<std::mutex> lk(g_cache_mtx);
+    if (epoch != g_cache_epoch.load()) return;   // 旧会话的迟到写入，丢弃
     g_cache[index] = std::move(data);
-    if (g_cache.size() > kCacheMaxSegments) g_cache.erase(g_cache.begin());
+    if (g_cache.size() <= kCacheSoftMax) return;
+
+    // ① 优先回收「播放前沿之前」的已播片：这部分 MF 不会再读，删了最安全。
+    //    ★ 必须同步把 g_play_frontier 抬到当前前沿：旧实现只在跳转时写前沿，
+    //      正常播放时它永远停在首次跳转点（min 只会变小），于是随着播放推进
+    //      已播片 index 反而 >= 卡住的前沿，① 一片都删不到，缓存一路涨到硬
+    //      上限 → 触发 ② 裁远未来片 → 前沿断洞。这里在写入时顺带推进前沿。
+    const int frontier = g_play_frontier.load();
+    if (frontier >= 0) {
+        for (auto it = g_cache.begin(); it != g_cache.end();) {
+            if (it->first >= frontier) break;   // 到前沿就停：后面的片一个都不能删
+            it = g_cache.erase(it);
+            if (g_cache.size() <= kCacheSoftMax) return;
+        }
+    }
+
+    // ② 已播片不够删但仍只是软超限：什么都不做，保持前沿连续（流畅优先）。
+    //    持续预取最终会触到硬上限，那时才从「最远未来」（最大 index）批量
+    //    删到软上限：
+    //    - 一次删一批（不是每写一片删一片），避免缓冲水位锯齿；
+    //    - 最大 index 一定是预取尾巴，删它不影响前沿连续段；
+    //    - 不保护刚写入的本片：若它恰是最大 index，删掉下次重下即可——
+    //      保护它反而会在次大处留洞，播放推进到那里又要自愈。
+    if (g_cache.size() <= kCacheHardMax) return;
+    while (g_cache.size() > kCacheSoftMax) {
+        auto it = g_cache.end();
+        --it;
+        g_cache.erase(it);
+    }
 }
 
-std::shared_ptr<std::vector<std::uint8_t>> CacheGet(int index) {
+std::shared_ptr<std::vector<std::uint8_t>> CacheGet(int index,
+                                                    std::uint64_t epoch) {
     std::lock_guard<std::mutex> lk(g_cache_mtx);
+    if (epoch != g_cache_epoch.load()) return nullptr;  // 旧会话不得读新缓存
     auto it = g_cache.find(index);
     return it == g_cache.end() ? nullptr : it->second;
 }
@@ -659,7 +710,12 @@ struct HlsState : std::enable_shared_from_this<HlsState> {
     std::wstring error;
 
     std::atomic<bool> stop{false};
+    std::uint64_t epoch = 0;                 // 会话所属缓存代次（VPOpen 赋值）
     std::atomic<int> served_index{-1};       // 播放前沿（最近被请求的分片）
+    // 宿主 /s/<秒>/<tick>/stream.ts 的 tick：每次跳转都不同。
+    // MF 重连会复用同一个 URL（tick 不变），宿主主动 seek 会换 tick。
+    // 据此区分「重连（前沿只能前进）」与「跳转（前沿必须重置到新起点）」。
+    std::atomic<unsigned long long> seek_gen{0};
     std::atomic<bool> sizes_probed{false};
     std::atomic<bool> sizes_ok{false};
     std::atomic<std::uint64_t> total_size{0};
@@ -698,12 +754,24 @@ struct HlsState : std::enable_shared_from_this<HlsState> {
 // 等待分片就绪（会驱动 served_index 提示下载优先级）。返回明文数据。
 std::shared_ptr<std::vector<std::uint8_t>> WaitSegReady(
     const std::shared_ptr<HlsState>& st, int index, int timeout_ms) {
-    st->served_index.store(std::max(st->served_index.load(), index));
+    const int served = std::max(st->served_index.load(), index);
+    st->served_index.store(served);
+    // 同步全局播放前沿（缓存逐出据此保留前沿之后的预取片）。
+    // ★ 2026-12-02 修正：旧代码用 min，前沿永远停在首次跳转点，播放前进时
+    //   卡在旧值 → 已播片（index 已 >= 该值）删不掉 → 缓存撑爆 → 被迫裁前沿
+    //   之后的片 → 缓冲倒退。改为跟随 served 单调前进； epochs 已隔离旧会话，
+    //   不存在多会话误删。回退跳转由 ServeChunked 的 min 分支单独负责重置。
+    for (;;) {
+        int cur = g_play_frontier.load();       // CAS 需可写 expected
+        const int next = cur < 0 ? served : std::max(cur, served);
+        if (cur == next || g_play_frontier.compare_exchange_weak(cur, next))
+            break;
+    }
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     for (;;) {
         if (st->stop.load()) return nullptr;
-        if (auto data = CacheGet(index)) return data;
+        if (auto data = CacheGet(index, st->epoch)) return data;
         auto seg = st->FindSeg(index);
         if (!seg) {
             // 直播窗口滑动可能把该片裁掉：视为不再可用
@@ -718,10 +786,20 @@ std::shared_ptr<std::vector<std::uint8_t>> WaitSegReady(
             return nullptr;
         }
         // 自愈：state=2（已下载）但缓存里没有 = 数据已被逐出（或跨会话
-        // CacheReset 清掉）。旧实现干等 30s 必超时 → 断流卡住（真机日志
-        // SEG_WAIT 超时 state=2）。把状态打回「待下载」让 DownloadLoop 重取。
+        // CacheReset 清掉）。把状态打回「待下载」让 DownloadLoop 重取。
+        // ★ 2026-12-02 加次数上限：旧实现每次都打回 0，若下载成功又被逐出
+        //   （逐出算法缺陷 / 多会话竞争），就 30s 循环 32 次，MF 拿不到数据、
+        //   宿主数据闸门把进度冻死（真机 hls_fail.log）。连续 3 次仍拿不到
+        //   就放弃等待，让 ServeChunked 断流、MF 重连重建，而不是原地死等。
         if (seg->state.load() == 2) {
-            ErrLog("SEG_WAIT 缓存逐出自愈 index=%d 重新下载\n", index);
+            const int heals = seg->heal_count.fetch_add(1) + 1;
+            if (heals > 3) {
+                ErrLog("SEG_WAIT 自愈放弃 index=%d heal=%d（反复被逐出）\n",
+                       index, heals);
+                return nullptr;
+            }
+            ErrLog("SEG_WAIT 缓存逐出自愈 index=%d heal=%d 重新下载\n",
+                   index, heals);
             seg->state.store(0);
         }
         {
@@ -970,15 +1048,23 @@ void DownloadLoop(std::shared_ptr<HlsState> st) {
         {
             std::lock_guard<std::mutex> lk(st->mtx);
             const int served = st->served_index.load();
+            // 持续缓冲：只预取播放前沿之后 kPrefetchWindow 片（≈60min）。
+            // 窗口外的未来分片先不下，等播放推进再补——避免下载线程把整部
+            // 片子全拉下来、缓存 churn 反而冲掉前沿附近的片（缓冲断流根因）。
+            const int horizon = served >= 0 ? served + kPrefetchWindow
+                                            : kPrefetchWindow;
             std::shared_ptr<Segment> fallback;
+            std::shared_ptr<Segment> older;   // 前沿之前的补全（seek/回看）
             for (auto& s : st->segs) {
                 const int state = s->state.load();
                 if (state != 0 && !(state == 3 && s->tries < 3)) continue;
-                // seek 优先：先补播放前沿之后的，再补更早的
-                if (s->index >= served) { seg = s; break; }
+                // 优先前沿之后、窗口之内的片（持续缓冲水位）
+                if (s->index >= served && s->index < horizon) { seg = s; break; }
+                // 前沿之前的片次要补（回看/seek），排在未来片之后
+                if (s->index < served && !older) older = s;
                 if (!fallback) fallback = s;
             }
-            if (!seg) seg = fallback;
+            if (!seg) seg = older ? older : fallback;
         }
         if (!seg) {
             std::unique_lock<std::mutex> lk(st->mtx);
@@ -1037,7 +1123,8 @@ void DownloadLoop(std::shared_ptr<HlsState> st) {
             // 否则段边界字节错位 → TS 失同步（解码错误 / 周期性闪烁）。
             seg->size = data.size();
             CachePut(seg->index,
-                     std::make_shared<std::vector<std::uint8_t>>(std::move(data)));
+                     std::make_shared<std::vector<std::uint8_t>>(std::move(data)),
+                     st->epoch);
             seg->state.store(2);
             {  // 维护点播总大小（去填充后；fMP4 的 init 段计入首片之前）
                 std::lock_guard<std::mutex> lk(st->mtx);
@@ -1122,7 +1209,7 @@ void ProbeSizes(std::shared_ptr<HlsState> st) {
             if (i >= snapshot.size() || st->stop.load() || any_fail.load())
                 return;
             auto& seg = snapshot[i];
-            if (auto d = CacheGet(seg->index)) {
+            if (auto d = CacheGet(seg->index, st->epoch)) {
                 seg->size = d->size();
                 continue;
             }
@@ -1293,7 +1380,9 @@ void SetupThread(std::shared_ptr<HlsState> st) {
     st->list_ready.store(true);
     st->cv.notify_all();
 
-    for (int i = 0; i < 4; ++i) st->workers.emplace_back(DownloadLoop, st);
+    // 8 个下载线程：加快预取，让播放前沿之后尽快填满 60min 缓冲水位，
+    // 网络抖动时也有充足备胎片。
+    for (int i = 0; i < 8; ++i) st->workers.emplace_back(DownloadLoop, st);
     st->sched_th = std::thread(ScheduleLoop, st);
     // AES-128 内容解密后每段比原分片短 1..16 字节（去 PKCS7 填充）。若仍按加密
     // 分片大小做 Range 探测，ServeRange 的字节映射会与「实际外发的解密大小」错位、
@@ -1379,8 +1468,9 @@ bool ServeRange(std::shared_ptr<HlsState> st, SOCKET c, std::uint64_t a,
             std::lock_guard<std::mutex> lk(st->mtx);
             for (auto& s : st->segs) {
                 if (!s) continue;
+                auto cached = s->size ? nullptr : CacheGet(s->index, st->epoch);
                 const std::uint64_t sz =
-                    s->size ? s->size : (CacheGet(s->index) ? CacheGet(s->index)->size() : 0);
+                    s->size ? s->size : (cached ? cached->size() : 0);
                 if (pos < prefix + sz) { seg_index = s->index; seg = s; break; }
                 prefix += sz;
             }
@@ -1403,7 +1493,8 @@ bool ServeRange(std::shared_ptr<HlsState> st, SOCKET c, std::uint64_t a,
 // start_sec > 0：按 #EXTINF 累加定位到目标时间所在分片，从该分片起输出。
 // 这是「拖动进度条」在无 Range / AES-128 流上唯一可行的实现：MF 对
 // chunked 流 SetCurrentTime 完全无效，只能让宿主用带起点的 URL 重开会话。
-bool ServeChunked(std::shared_ptr<HlsState> st, SOCKET c, double start_sec) {
+bool ServeChunked(std::shared_ptr<HlsState> st, SOCKET c, double start_sec,
+                  unsigned long long seek_gen = 0) {
     char head[192];
     std::snprintf(head, sizeof(head),
                   "HTTP/1.1 200 OK\r\n"
@@ -1441,11 +1532,35 @@ bool ServeChunked(std::shared_ptr<HlsState> st, SOCKET c, double start_sec) {
             }
         }
     }
-    // 只在「按起点跳转」的连接上把 DownloadLoop 的下载前沿推到目标分片。
-    // ★ 不能每个连接都 store：MF 之外还会有其它 GET（旧的 RANGE probe、
-    //   播放器重连、外部探测），它们 start_sec=0 会把 played frontier 重置回
-    //   首片，让正在播放的连接等不到后续分片 → 缓冲耗尽 → 解码/网络错误。
-    if (start_sec > 0.0) st->served_index.store(index);
+    // 只在「按起点跳转」的连接上调整 DownloadLoop 的下载前沿。
+    // ★ 2026-11-28 修正：不能一律单调。
+    //   · MF 重连：复用宿主给的 URL（含 tick）→ seek_gen 不变，前沿只进不退，
+    //     防止 16:35 那种「600s 缓冲被小 start_sec 误报成 0」。
+    //   · 宿主主动 seek（拖动 / 续播重开）：URL 里的 tick 每次都变 → 这是真跳转，
+    //     前沿必须重置到新起点（包括向后跳）。旧代码把它也当重连，导致
+    //     served_index 停在旧位置、AheadReadySeconds 永远为 0、进度锁死。
+    if (start_sec > 0.0) {
+        const unsigned long long old_gen = st->seek_gen.load();
+        const bool host_seek = seek_gen != 0 && seek_gen != old_gen;
+        int frontier = index;
+        if (host_seek) {
+            st->seek_gen.store(seek_gen);
+            st->served_index.store(frontier);
+            DBG("SEEK gen %llu -> %llu reset frontier to seg=%d start=%.2f\n",
+                old_gen, seek_gen, frontier, start_sec);
+        } else {
+            const int old = st->served_index.load();
+            frontier = std::max(old, index);   // MF 重连：只进不退
+            st->served_index.store(frontier);
+        }
+        // 同步全局播放前沿（多会话取 min，避免误删别的会话要用的片）。
+        for (;;) {
+            int cur = g_play_frontier.load();   // CAS 需可写 expected
+            const int next = cur < 0 ? frontier : std::min(cur, frontier);
+            if (cur == next || g_play_frontier.compare_exchange_weak(cur, next))
+                break;
+        }
+    }
     DBG("SERVE chunked start=%.2f first_seg=%d\n", start_sec, index);
     while (!st->stop.load()) {
         auto seg = st->FindSeg(index);
@@ -1495,13 +1610,34 @@ void HandleConn(std::shared_ptr<HlsState> st, SOCKET c) {
         const bool req_ts = n >= 10 && path.compare(n - 10, 10, "/stream.ts") == 0;
         const bool req_mp4 = n >= 11 && path.compare(n - 11, 11, "/stream.mp4") == 0;
         double start_sec = 0.0;
+        unsigned long long seek_gen = 0;
         std::string start_prefix;
         if (n > 3 && path.compare(0, 3, "/s/") == 0) {
             const size_t slash = path.find('/', 3);
             if (slash != std::string::npos && slash > 3) {
                 start_sec = atof(path.substr(3, slash - 3).c_str());
-                if (start_sec > 0.0) start_prefix = path.substr(0, slash);
-                else start_sec = 0.0;
+                if (start_sec > 0.0) {
+                    // 新格式 /s/<秒>/<tick>/stream.ts：tick 是宿主跳转代次。
+                    // 旧格式 /s/<秒>/stream.ts 没有 tick → seek_gen=0（重连语义）。
+                    const size_t gen_end = path.find('/', slash + 1);
+                    if (gen_end != std::string::npos && gen_end > slash + 1) {
+                        const std::string gen_str =
+                            path.substr(slash + 1, gen_end - slash - 1);
+                        bool digits = !gen_str.empty();
+                        for (char ch : gen_str)
+                            if (ch < '0' || ch > '9') { digits = false; break; }
+                        if (digits)
+                            seek_gen = std::strtoull(gen_str.c_str(),
+                                                     nullptr, 10);
+                        // fMP4 重定向必须保留整个 /s/<秒>/<tick> 前缀，
+                        // 否则第二次请求丢掉代次，会被误判成 MF 重连。
+                        start_prefix = path.substr(0, gen_end);
+                    } else {
+                        start_prefix = path.substr(0, slash);
+                    }
+                } else {
+                    start_sec = 0.0;
+                }
             }
         }
         if (req_ts || req_mp4) {
@@ -1527,7 +1663,7 @@ void HandleConn(std::shared_ptr<HlsState> st, SOCKET c) {
                 // 拖动进度条：从目标时间所在分片开始输出（含 fMP4 init 段）。
                 // 带起点时一律 chunked：MF 对无 Content-Length 的流无法
                 // SetCurrentTime，但重开会话后画面本身就从目标处开始。
-                ok = ServeChunked(std::move(st), c, start_sec);
+                ok = ServeChunked(std::move(st), c, start_sec, seek_gen);
             } else if (st->sizes_ok.load()) {
                 // 点播：Range: bytes=A-B | A- | -N(忽略后缀语义，按 A=0)
                 std::uint64_t a = 0, b = UINT64_MAX;
@@ -1616,6 +1752,7 @@ VPSession* VpOpen(const wchar_t* url, const VPHttpConfig* cfg,
     CacheReset();
 
     auto st = std::make_shared<HlsState>();
+    st->epoch = g_cache_epoch.load();   // CacheReset 已递增，绑定本会话代次
     st->origin = url;
     st->user_agent = cfg && cfg->user_agent ? cfg->user_agent : L"";
     st->referer = cfg && cfg->referer ? cfg->referer : L"";
@@ -1686,9 +1823,15 @@ double AheadReadySeconds(const std::shared_ptr<HlsState>& st, double cap) {
     for (const auto& seg : st->segs) {
         if (!seg || seg->index < served) continue;
         if (seg->state.load() != 2) break;          // 前沿断点：后续未下
-        if (!CacheGet(seg->index)) break;           // 已逐出（自愈重下中）
+        if (!CacheGet(seg->index, st->epoch)) break;  // 已逐出（自愈重下中）
         ready_sec += seg->duration > 0.0 ? seg->duration : 6.0;
-        if (ready_sec >= cap) break;
+        // ★ 2026-12-02 钳平 cap：旧实现超过 cap 就 break 但把「跨过 cap 的
+        //   那一片」整片计入（599+5=604），随着前沿逐片前进，累加值在
+        //   600~604 之间来回跳，缓冲条末端跟着前后抖。钳到 cap 后恒定 600。
+        if (ready_sec >= cap) {
+            ready_sec = cap;
+            break;
+        }
     }
     return ready_sec;
 }
@@ -1708,14 +1851,37 @@ int VpPollBuffering(VPSession* s) {
     return ratio >= 100.0 ? 100 : static_cast<int>(ratio);
 }
 
-// 前方连续就绪秒数（cap 300）：进度条浅色缓冲段用——15s 百分比目标在
-// 长片上只有几像素，看不出预加载进度（用户反馈）。
+// 当前正在服务的分片在媒体时间轴上的起始秒（点播）。宿主用它校正 seek 后
+// MF 回退到关键帧造成的进度偏差（用户拖到 1418s、MF 从 1406s 关键帧解码）。
+// 直播 / 列表未就绪 / 未知返回 -1。
+double VpPollServedPos(VPSession* s) {
+    if (!s) return -1.0;
+    auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
+    if (st->stop.load() || st->list_failed || !st->list_ready.load())
+        return -1.0;
+    if (st->live.load()) return -1.0;
+    const int served = st->served_index.load();
+    if (served < 0) return -1.0;
+    double acc = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        for (const auto& seg : st->segs) {
+            if (!seg) continue;
+            if (seg->index >= served) break;
+            acc += seg->duration > 0.0 ? seg->duration : 6.0;
+        }
+    }
+    return acc;
+}
+
+// 前方连续就绪秒数（cap 600）：进度条浅色缓冲段用——15s 百分比目标在
+// 长片上只有几像素，看不出预加载进度（用户反馈）。匹配 60min 持续缓冲水位。
 int VpPollBuffered(VPSession* s) {
     if (!s) return -1;
     auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
     if (st->stop.load() || st->list_failed || !st->list_ready.load())
         return -1;
-    const double ready_sec = AheadReadySeconds(st, 300.0);
+    const double ready_sec = AheadReadySeconds(st, 600.0);
     return static_cast<int>(ready_sec);
 }
 
@@ -1753,6 +1919,7 @@ HRESULT WINAPI ttpGetVideoProtocol(VPProtocolApi* out) {
     out->close = VpClose;
     out->poll_buffering = VpPollBuffering;
     out->poll_buffered = VpPollBuffered;
+    out->poll_served_pos = VpPollServedPos;
     return S_OK;
 }
 
