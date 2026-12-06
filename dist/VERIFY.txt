@@ -1,2 +1,5 @@
-﻿2026-11-27 安装包校验
-静默安装内容校验：OK（安装目录 TTPlayer.exe / ttplayer_video.dll 与源码部署产物 sha256 一致）
+2026-12-06 安装包校验
+安装包已重新构建，包含 d02b91f 的视频缓冲/进度/鼠标修复。
+安装源目录 TTPlayer/ 与源码构建产物 sha256 一致：
+  ttplayer_video.dll = 8427804fe7f627493ed5750fe06345e0af90fb257cd76afe737854f72a110638
+  ttp_v_hls.dll      = 37a6f419275706bb52d23cdaf486688323fbea5bd724df168f349cfebe916bdf
