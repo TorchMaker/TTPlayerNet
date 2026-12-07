@@ -462,6 +462,11 @@ struct PlayerState {
     //   保持当前显示位置，不把跳变量灌进进度。
     double raw_origin = -1.0;          // 锚点：本会话首个可信 raw
     double clock_at_origin = 0.0;      // 锚点：对应时刻的显示位置
+    // 广告插播检测：raw 大幅回退 = 广告片用了独立时间轴（真机 1688→15.2）。
+    // 广告结束后 raw 大幅前进回正片时间轴，此时 MF 视频渲染器常卡在广告
+    // 最后一帧（音频继续），需要重建一次让画面重新同步。
+    DWORD ad_break_tick = 0;
+    DWORD ad_resync_tick = 0;          // 上次广告重同步时刻（限频）
     bool backend_clock_usable = false; // 是否观察到过合理增量
     DWORD last_backend_progress_tick = 0;
     // 本地代理偶发断流时只自动重开一次，避免无限重试；换源/换集清零。
@@ -1191,6 +1196,7 @@ void ResetPlayClock(PlayerState* st, double target) {
     st->data_gate_since = 0;
     st->raw_origin = -1.0;             // 待首次采样建立锚点
     st->clock_at_origin = target;
+    st->ad_break_tick = 0;             // 换起点：清广告插播状态
     st->backend_clock_usable = false;
     st->last_backend_progress_tick = st->play_clock_tick;
     st->stall_last_pos = -1.0;
@@ -1734,6 +1740,32 @@ void AdvancePlayClock(PlayerState* st) {
         st->clock_at_origin = st->play_clock_base;
         st->last_backend_delta = 0.0;
         if (delta < -0.05 || delta > max_delta) ++st->rejected_delta_count;
+
+        // ★ 广告插播检测（2026-12-07 用户反馈「广告播完卡在广告画面、
+        //   声音继续走」）：广告片带独立时间轴，raw 会大幅回退（真机
+        //   1688→15.2，回退 1673s）。广告播完 raw 再大幅前进回正片时间轴，
+        //   但 MF 的视频渲染器常停在广告最后一帧（音频轨道独立继续）。
+        //   检测「大幅回退 → 大幅前进」即广告结束，重建一次渲染器让画面
+        //   重新同步；限频 20s，避免连续广告反复重建。
+        if (delta < -120.0) {
+            if (st->ad_break_tick == 0) {
+                AppendUiLog("AD break raw=" + std::to_string(raw_now) +
+                            " delta=" + std::to_string(delta));
+            }
+            st->ad_break_tick = now;
+        } else if (st->ad_break_tick != 0 && delta > 120.0) {
+            st->ad_break_tick = 0;
+            if (!st->user_paused &&
+                now - st->ad_resync_tick > 20000) {
+                st->ad_resync_tick = now;
+                AppendUiLog("AD ended -> resync video pos=" +
+                            std::to_string(CurrentPosition(st)));
+                // 重建到当前位置：与「卡住重开」同路径，但不动恢复预算。
+                RebuildRendererAt(st, CurrentPosition(st), 0, 0, 0, 0,
+                                  /*force=*/true);
+                return;
+            }
+        }
     }
     st->last_backend_pos = raw_now;
     st->play_clock_tick = now;

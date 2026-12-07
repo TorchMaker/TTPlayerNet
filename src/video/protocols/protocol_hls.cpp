@@ -1042,8 +1042,12 @@ bool ParseMediaPlaylist(const std::string& text, const std::string& base_url,
 
 // ───────────────────────── 下载 / 调度 / 探测线程 ─────────────────────────
 
-void DownloadLoop(std::shared_ptr<HlsState> st) {
-    while (!st->stop.load()) {
+// 下载一片（一次循环体）。异常统一由 DownloadLoop 捕获——协议插件运行在
+// 播放器进程内，任何未捕获的 C++ 异常都会 std::terminate → abort →
+// __fastfail，整个播放器闪退（真机 2026-12-07 15:29：ucrtbase 0xc0000409，
+// fastfail code 7，栈里 ttp_v_hls + VCRUNTIME140 + winhttp，典型是分片较大
+// 时 std::bad_alloc / 字符串 length_error 逃出线程边界）。
+void DownloadStep(const std::shared_ptr<HlsState>& st) {
         std::shared_ptr<Segment> seg;
         {
             std::lock_guard<std::mutex> lk(st->mtx);
@@ -1069,10 +1073,10 @@ void DownloadLoop(std::shared_ptr<HlsState> st) {
         if (!seg) {
             std::unique_lock<std::mutex> lk(st->mtx);
             st->cv.wait_for(lk, std::chrono::milliseconds(200));
-            continue;
+            return;
         }
         int expect = seg->state.load() == 0 ? 0 : 3;
-        if (!seg->state.compare_exchange_strong(expect, 1)) continue;
+        if (!seg->state.compare_exchange_strong(expect, 1)) return;
         seg->tries++;
 
         std::vector<std::uint8_t> data;
@@ -1139,12 +1143,26 @@ void DownloadLoop(std::shared_ptr<HlsState> st) {
             seg->state.store(3);
         }
         st->cv.notify_all();
+}
+
+void DownloadLoop(std::shared_ptr<HlsState> st) {
+    while (!st->stop.load()) {
+        try {
+            DownloadStep(st);
+        } catch (const std::exception& e) {
+            ErrLog("EXC download: %s\n", e.what());
+            Sleep(300);
+        } catch (...) {
+            ErrLog("EXC download: unknown\n");
+            Sleep(300);
+        }
     }
 }
 
 void ScheduleLoop(std::shared_ptr<HlsState> st) {
     DWORD last_refresh = 0;
     while (!st->stop.load()) {
+        try {
         if (st->live && st->list_ready.load() &&
             GetTickCount() - last_refresh > 6000) {
             last_refresh = GetTickCount();
@@ -1191,6 +1209,13 @@ void ScheduleLoop(std::shared_ptr<HlsState> st) {
             st->cv.notify_all();
         }
         Sleep(120);
+        } catch (const std::exception& e) {
+            ErrLog("EXC schedule: %s\n", e.what());
+            Sleep(500);
+        } catch (...) {
+            ErrLog("EXC schedule: unknown\n");
+            Sleep(500);
+        }
     }
 }
 
@@ -1204,25 +1229,33 @@ void ProbeSizes(std::shared_ptr<HlsState> st) {
     std::atomic<size_t> cursor{0};
     std::atomic<bool> any_fail{false};
     auto worker = [&]() {
-        for (;;) {
-            const size_t i = cursor.fetch_add(1);
-            if (i >= snapshot.size() || st->stop.load() || any_fail.load())
-                return;
-            auto& seg = snapshot[i];
-            if (auto d = CacheGet(seg->index, st->epoch)) {
-                seg->size = d->size();
-                continue;
+        try {
+            for (;;) {
+                const size_t i = cursor.fetch_add(1);
+                if (i >= snapshot.size() || st->stop.load() || any_fail.load())
+                    return;
+                auto& seg = snapshot[i];
+                if (auto d = CacheGet(seg->index, st->epoch)) {
+                    seg->size = d->size();
+                    continue;
+                }
+                std::uint64_t sz = 0;
+                if (HttpProbeSize(AsciiToWide(seg->url), st->user_agent,
+                                  st->referer, st->timeout_ms, &sz)) {
+                    seg->size = sz;
+                } else {
+                    DBG("PROBE fail url=%s（回退 chunked 顺序流）\n",
+                        seg->url.c_str());
+                    any_fail.store(true);
+                    return;
+                }
             }
-            std::uint64_t sz = 0;
-            if (HttpProbeSize(AsciiToWide(seg->url), st->user_agent,
-                              st->referer, st->timeout_ms, &sz)) {
-                seg->size = sz;
-            } else {
-                DBG("PROBE fail url=%s（回退 chunked 顺序流）\n",
-                    seg->url.c_str());
-                any_fail.store(true);
-                return;
-            }
+        } catch (const std::exception& e) {
+            ErrLog("EXC probe: %s\n", e.what());
+            any_fail.store(true);
+        } catch (...) {
+            ErrLog("EXC probe: unknown\n");
+            any_fail.store(true);
         }
     };
     std::vector<std::thread> pool;
@@ -1243,6 +1276,7 @@ void ProbeSizes(std::shared_ptr<HlsState> st) {
 
 // 初始化线程：master → 媒体列表 → key → 启动下载/调度/探测
 void SetupThread(std::shared_ptr<HlsState> st) {
+    try {
     std::string text;
     std::wstring cur = st->origin;
     bool ok = false;
@@ -1389,6 +1423,13 @@ void SetupThread(std::shared_ptr<HlsState> st) {
     // 总长对不上 → 解码错误或死循环发空字节。AES 内容不走 Range 探测，改用
     // ServeChunked 顺序流式（按真实解密字节外发），从根本上消除大小不一致。
     if (!live && !any_enc) ProbeSizes(st);
+    } catch (const std::exception& e) {
+        ErrLog("EXC setup: %s\n", e.what());
+        st->Fail(L"初始化异常（内存不足或播放列表异常）");
+    } catch (...) {
+        ErrLog("EXC setup: unknown\n");
+        st->Fail(L"初始化异常");
+    }
 }
 
 // ───────────────────────── 本地代理 ─────────────────────────
@@ -1697,7 +1738,19 @@ void AcceptLoop(std::shared_ptr<HlsState> st) {
         const SOCKET c = accept(st->listener,
                                 reinterpret_cast<sockaddr*>(&peer), &len);
         if (c == INVALID_SOCKET) break;   // listener 已关（VPClose）
-        std::thread([st, c]() { HandleConn(st, c); }).detach();
+        // 每个连接一个线程：异常必须在这里吞掉，否则逃出线程边界 →
+        // std::terminate → 整个播放器闪退（见 DownloadStep 上方说明）。
+        std::thread([st, c]() {
+            try {
+                HandleConn(st, c);
+            } catch (const std::exception& e) {
+                ErrLog("EXC conn: %s\n", e.what());
+                closesocket(c);
+            } catch (...) {
+                ErrLog("EXC conn: unknown\n");
+                closesocket(c);
+            }
+        }).detach();
     }
 }
 
