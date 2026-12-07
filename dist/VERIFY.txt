@@ -1,5 +1,5 @@
-2026-12-06 安装包校验
-安装包已重新构建，包含 d02b91f 的视频缓冲/进度/鼠标修复。
+2026-12-07 安装包校验
+安装包已重新构建，包含 ebb1670 的广告卡画面与闪退修复。
 安装源目录 TTPlayer/ 与源码构建产物 sha256 一致：
-  ttplayer_video.dll = 8427804fe7f627493ed5750fe06345e0af90fb257cd76afe737854f72a110638
-  ttp_v_hls.dll      = 37a6f419275706bb52d23cdaf486688323fbea5bd724df168f349cfebe916bdf
+  ttplayer_video.dll = ef370bf136c5f78dc8902966f75a18edaaf5c849357dfb7232b40c8da936b912
+  ttp_v_hls.dll      = 8d3189b8acbef3a0a5aaaeb3ea787f6923bff5404975781d7877cb0da0c0d01f
