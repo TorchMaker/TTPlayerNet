@@ -1679,6 +1679,26 @@ void AdvancePlayClock(PlayerState* st) {
     // 老式 chunked 流：GetCurrentTime 恒 0，拿不到增量。保留本地兜底，
     // 但代理明确报告「前方 0 缓冲」（pct==0）时冻结，避免网络卡顿空跑。
     if (!st->backend_clock_usable && raw_now <= 0.0) {
+        // ★ 2026-12-07 防呆：代理已经服务在别处（served 与显示位置差
+        // >30s）时，本地兜底只会让进度条从错误起点空跑——真机日志出现
+        // 过 pos=0 / served=679.5 / raw 无效的「画面停住、时间照走」。
+        // 此时冻结并在 3s 后按预算恢复，不把本地时钟当作播放证据。
+        const double served_pos =
+            VideoProtocolRegistry::PollServedPos(st->proto_session);
+        if (st->proto_session && served_pos >= 0.0 &&
+            std::abs(served_pos - CurrentPosition(st)) > 30.0) {
+            st->play_clock_tick = now;
+            if (st->data_gate_since == 0) st->data_gate_since = now;
+            else if (now - st->data_gate_since > 3000 &&
+                     !st->buffering && !st->error_retried) {
+                st->data_gate_since = 0;
+                AppendUiLog(std::string("CLOCK mismatch -> recover pos=") +
+                            std::to_string(CurrentPosition(st)) +
+                            " served=" + std::to_string(served_pos));
+                AutoRecoverPlayback(st, "clock-mismatch");
+            }
+            return;
+        }
         if (st->buffer_percent != 0) st->play_clock_base += elapsed;
         clamp_pos();
         st->play_clock_tick = now;
@@ -1758,11 +1778,19 @@ void AdvancePlayClock(PlayerState* st) {
             if (!st->user_paused &&
                 now - st->ad_resync_tick > 20000) {
                 st->ad_resync_tick = now;
+                const double ad_pos = CurrentPosition(st);
                 AppendUiLog("AD ended -> resync video pos=" +
-                            std::to_string(CurrentPosition(st)));
+                            std::to_string(ad_pos));
                 // 重建到当前位置：与「卡住重开」同路径，但不动恢复预算。
-                RebuildRendererAt(st, CurrentPosition(st), 0, 0, 0, 0,
-                                  /*force=*/true);
+                if (!RebuildRendererAt(st, ad_pos, 0, 0, 0, 0,
+                                       /*force=*/true)) {
+                    // 重建失败不能静默：否则画面停在广告最后一帧，也没人
+                    // 触发恢复。交给已有缓冲超时路径按预算重建/换源。
+                    AppendUiLog("AD ended resync FAILED -> buffering pos=" +
+                                std::to_string(ad_pos));
+                    st->buffering = true;
+                    st->buffering_tick = GetTickCount();
+                }
                 return;
             }
         }
@@ -3132,7 +3160,12 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 // ★ 本地 HLS 代理偶发断流（分片暂未就绪 / 旧 RANGE probe 抢
                 //   资源）会让 MF 在开播几秒后报「解码或网络错误」。第一次
-                //   ERROR 不直接判死，用不带起点的原始 media URL 重开一次。
+                //   ERROR 不直接判死，按**失败前的显示位置**重开一次。
+                //   ⚠ 2026-12-07 修正：旧实现 ResetPlayClock(0) + 打开不带
+                //   /s/ 起点的原始 URL，等于从 0 重播；而 MF 仍按旧位置发
+                //   Range 请求，代理前沿冲突（真机 hls_fail.log 里 index=0
+                //   自愈 5 次后放弃），画面停住、进度从 0 空跑。现在优先
+                //   带 /s/<pos>/<tick>/ 起点重开，保留用户当前位置。
                 //   error_retried 在换源/换集时清零，不会无限重试。
                 if (!st->error_retried && !st->web_mode &&
                     NeedsRestartSeek(st) && st->backend && st->video_host) {
@@ -3143,10 +3176,30 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         free(reinterpret_cast<void*>(lp));
                         lp = 0;   // 下面的正常路径不要二次 free
                     }
-                    ResetPlayClock(st, 0.0);
-                    st->opened_ok = st->backend->Open(
-                        st->video_host, st->protocol_media_url, {});
-                    if (st->opened_ok) {
+                    const double failed_pos = CurrentPosition(st);
+                    bool retried = false;
+                    if (failed_pos >= 1.0) {
+                        // RestartProxyAt 内部生成新 tick 的 /s/<pos>/ URL
+                        // 并 ResetPlayClock(pos)：画面与进度一起续上。
+                        retried = RestartProxyAt(st, failed_pos);
+                        char t[160];
+                        std::snprintf(t, sizeof(t),
+                                      "ERROR auto-retry at %.1f %s (once)",
+                                      failed_pos, retried ? "OK" : "FAILED");
+                        AppendUiLog(t);
+                    } else {
+                        // 位置还在片头（<1s）：不带起点的原始 URL 与 /s/0
+                        // 等价，保留旧行为给首帧偶发错误一次机会。
+                        ResetPlayClock(st, 0.0);
+                        retried = (st->backend->Open(
+                                       st->video_host, st->protocol_media_url,
+                                       {}) != 0);
+                        st->opened_ok = retried;
+                        if (retried)
+                            AppendUiLog("ERROR auto-retry original proxy "
+                                        "url (at head, once)");
+                    }
+                    if (retried) {
                         st->backend->Play();
                         st->playing = true;
                         st->user_paused = false;   // 重新打开即播放
@@ -3154,13 +3207,14 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         st->resolving = false;
                         st->hls_running = false;
                         st->download_running = false;
+                        st->buffering = false;
                         st->error_text.clear();
                         ShowWindow(st->video_host, SW_SHOW);
-                        AppendUiLog("ERROR auto-retry original proxy url (once)");
                         InvalidateRect(hwnd, nullptr, FALSE);
                         return 0;
                     }
-                    // 重开失败：保留 error_text，继续走下面的错误显示。
+                    // 重开失败：保留 error_text，继续走下面的错误显示
+                    // 与自动换源；绝不退回不带起点的 URL 从头重播。
                 }
                 st->playing = false;
                 st->download_running = false;   // 下载回退失败也要复位浮层状态
