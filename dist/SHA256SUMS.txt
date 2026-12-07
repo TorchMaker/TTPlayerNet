@@ -1,7 +1,7 @@
-# sha256 - 2026-12-07 build (commit ebb1670)
+# sha256 - 2026-12-07 build (commit 1c684d4)
 
-d38a12e39cc662d5d37f287207ebf6c8000b561fe20fe75c8b7919591bfade66  千千静听2026-Setup.exe
+c81ef8b4b2ab8bec7b30e1fa5d3a593e70a12a54423e8c9f0e4e9a6d3e9ec9eb  千千静听2026-Setup.exe
 ec550d78da87bbb55abb8ebdbeba72d739356f4455b5eda870cfc333e4a31404  TTPlayer.exe
 432cb50f74ffeeab75807020a4dc9d7428641899956f1ad02b55e049acdc744c  TTPlayer.rll
-ef370bf136c5f78dc8902966f75a18edaaf5c849357dfb7232b40c8da936b912  ttplayer_video.dll
+d6f47e597dae1809546295f419cef9155cf6dc5970dcdf46d6d99052331c7f0a  ttplayer_video.dll
 8d3189b8acbef3a0a5aaaeb3ea787f6923bff5404975781d7877cb0da0c0d01f  ttp_v_hls.dll

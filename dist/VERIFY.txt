@@ -1,5 +1,7 @@
 2026-12-07 安装包校验
-安装包已重新构建，包含 ebb1670 的广告卡画面与闪退修复。
+安装包已重新构建，包含 1c684d4 的「长时间暂停后广告结束停止」修复：
+错误重试带 /s/<pos>/ 起点续播、广告重同步失败转入缓冲超时恢复、
+后端时钟无效且代理服务位置偏离时冻结进度并按预算恢复。
 安装源目录 TTPlayer/ 与源码构建产物 sha256 一致：
-  ttplayer_video.dll = ef370bf136c5f78dc8902966f75a18edaaf5c849357dfb7232b40c8da936b912
+  ttplayer_video.dll = d6f47e597dae1809546295f419cef9155cf6dc5970dcdf46d6d99052331c7f0a
   ttp_v_hls.dll      = 8d3189b8acbef3a0a5aaaeb3ea787f6923bff5404975781d7877cb0da0c0d01f
