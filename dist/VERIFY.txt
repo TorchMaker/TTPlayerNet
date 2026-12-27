@@ -1,7 +1,10 @@
-2026-12-07 安装包校验
-安装包已重新构建，包含 1c684d4 的「长时间暂停后广告结束停止」修复：
-错误重试带 /s/<pos>/ 起点续播、广告重同步失败转入缓冲超时恢复、
-后端时钟无效且代理服务位置偏离时冻结进度并按预算恢复。
+2026-12-27 安装包校验
+安装包已重新构建，包含 a043d33 的「HLS 播放引擎 / 缓冲进度 / 鼠标交互」修复：
+HLS(m3u8) 线路改由本地代理 + WebView2 + hls.js 播放（分片转发、代理 403 回退直连、
+起播超时与致命错误自动换线）；缓冲进度由页面 <video>.buffered 回推，驱动进度条
+缓冲段与「正在缓冲 n%」浮层；WebView2 画面区鼠标事件按视口比例回传宿主，
+支持单击暂停、双击全屏、全屏底部按钮点击与悬停高亮。
 安装源目录 TTPlayer/ 与源码构建产物 sha256 一致：
-  ttplayer_video.dll = d6f47e597dae1809546295f419cef9155cf6dc5970dcdf46d6d99052331c7f0a
-  ttp_v_hls.dll      = 8d3189b8acbef3a0a5aaaeb3ea787f6923bff5404975781d7877cb0da0c0d01f
+  TTPlayer.exe       = 57102836f25bc79f731b90cfe2a66454df421dbc822fccdaef7f5075d58e2a2e
+  ttplayer_video.dll = c5427e28606e96d7c69c853bc21536c1e53c6145db8449b6762cbf0b7229fa2b
+  ttp_v_hls.dll      = 493f2451b08b6edf33c221051848c7d36f568f52c6d9163eaf0d19def7f26630
