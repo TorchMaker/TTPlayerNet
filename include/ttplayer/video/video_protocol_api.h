@@ -83,6 +83,12 @@ typedef struct VPProtocolApi {
     // 进度偏差：用户拖到 1418s，MF 可能从 1406s 的关键帧开始解码，进度条应
     // 反映实际画面位置而不是拖动目标。
     double (*poll_served_pos)(VPSession* s);
+    // ── ABI v1 末尾继续追加（二进制兼容）──
+    // 宿主把「真实显示位置（秒）」上报给插件（250ms 一次）。插件据此把
+    // 「网络预读前沿 served_index」与「播放前沿」分离：缓存逐出只能删
+    // 真正播过的片，缓冲百分比从显示位置起算。可为 NULL：旧 DLL 不填时
+    // 插件回退到 served 语义，旧宿主不调用时插件回退到 served 语义。
+    void (*report_play_pos)(VPSession* s, double play_pos_sec);
 } VPProtocolApi;
 
 // ── 每个协议 DLL 的唯一导出（对齐音频插件 ttpGetSoundAddIn 的工厂模式）──

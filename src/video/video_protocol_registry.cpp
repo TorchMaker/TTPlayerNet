@@ -66,7 +66,8 @@ void VideoProtocolRegistry::LoadAll() {
     do {
         const std::wstring full = dir + L"\\" + fd.cFileName;
         if (!IsVideoProtocolName(full)) continue;
-        HMODULE mod = LoadLibraryW(full.c_str());
+        HMODULE mod = nullptr;
+        try { mod = LoadLibraryW(full.c_str()); } catch (...) {}
         if (!mod) continue;
         // 与音频插件的 ttpGetSoundAddIn 同构的唯一工厂导出。
         // ⚠ Win32/x86 下 WINAPI(stdcall) 的 C 导出会被链接器修饰成
@@ -83,17 +84,24 @@ void VideoProtocolRegistry::LoadAll() {
         }
         auto* p = new LoadedProtocol();
         p->mod = mod;
-        const HRESULT hr = factory(&p->api);
-        if (FAILED(hr) || !p->api.api_version ||
-            p->api.api_version() != VP_PROTOCOL_API_VERSION ||
-            !p->api.info || !p->api.probe || !p->api.open || !p->api.poll ||
-            !p->api.close) {
+        HRESULT hr = E_FAIL;
+        bool api_ok = false;
+        try {
+            hr = factory(&p->api);
+            api_ok = SUCCEEDED(hr) && p->api.api_version &&
+                     p->api.api_version() == VP_PROTOCOL_API_VERSION &&
+                     p->api.info && p->api.probe && p->api.open &&
+                     p->api.poll && p->api.close;
+        } catch (...) {
+            api_ok = false;
+        }
+        if (!api_ok) {
             FreeLibrary(mod);
             delete p;
             continue;
         }
         VPProtocolInfo pi{};
-        p->api.info(&pi);
+        try { p->api.info(&pi); } catch (...) {}
         p->name = pi.name ? pi.name : fd.cFileName;
         protocols_.push_back(p);
     } while (FindNextFileW(find, &fd));
@@ -117,7 +125,8 @@ ProtocolSession* VideoProtocolRegistry::Open(const std::wstring& url,
     LoadedProtocol* best = nullptr;
     int best_score = 0;
     for (LoadedProtocol* p : protocols_) {
-        const int score = p->api.probe(url.c_str());
+        int score = 0;
+        try { score = p->api.probe(url.c_str()); } catch (...) {}
         if (score > best_score) {
             best_score = score;
             best = p;
@@ -132,10 +141,16 @@ ProtocolSession* VideoProtocolRegistry::Open(const std::wstring& url,
     cfg.options = options.empty() ? nullptr : options.c_str();
 
     wchar_t media[MAX_PATH * 4]{};
-    VPSession* handle =
-        best->api.open(url.c_str(), &cfg, media, MAX_PATH * 4);
+    VPSession* handle = nullptr;
+    try {
+        handle = best->api.open(url.c_str(), &cfg, media, MAX_PATH * 4);
+    } catch (...) {
+        handle = nullptr;
+    }
     if (!handle || !media[0]) {
-        if (handle) best->api.close(handle);   // 没给出媒体地址视为失败
+        if (handle) {
+            try { best->api.close(handle); } catch (...) {}
+        }
         return nullptr;
     }
     auto* s = new ProtocolSession();
@@ -148,42 +163,69 @@ ProtocolSession* VideoProtocolRegistry::Open(const std::wstring& url,
 int VideoProtocolRegistry::Poll(ProtocolSession* s, std::wstring* out_err) {
     if (!s || !s->proto || !s->handle) return VP_POLL_ERROR;
     wchar_t err[512]{};
-    const int state = s->proto->api.poll(reinterpret_cast<VPSession*>(s->handle),
-                                         err, 512);
-    if (state == VP_POLL_ERROR && out_err) *out_err = err;
-    return state;
+    try {
+        const int state = s->proto->api.poll(
+            reinterpret_cast<VPSession*>(s->handle), err, 512);
+        if (state == VP_POLL_ERROR && out_err) *out_err = err;
+        return state;
+    } catch (...) {
+        if (out_err) *out_err = L"协议插件 poll 异常";
+        return VP_POLL_ERROR;
+    }
 }
 
 int VideoProtocolRegistry::PollBuffering(ProtocolSession* s) {
     if (!s || !s->proto || !s->handle) return -1;
     // 旧协议 DLL 不认识此字段（宿主 api{} 初始化为 0）→ 安全回退 -1。
     if (!s->proto->api.poll_buffering) return -1;
-    return s->proto->api.poll_buffering(
-        reinterpret_cast<VPSession*>(s->handle));
+    try {
+        return s->proto->api.poll_buffering(
+            reinterpret_cast<VPSession*>(s->handle));
+    } catch (...) { return -1; }
 }
 
 int VideoProtocolRegistry::PollBuffered(ProtocolSession* s) {
     if (!s || !s->proto || !s->handle) return -1;
     if (!s->proto->api.poll_buffered) return -1;
-    return s->proto->api.poll_buffered(
-        reinterpret_cast<VPSession*>(s->handle));
+    try {
+        return s->proto->api.poll_buffered(
+            reinterpret_cast<VPSession*>(s->handle));
+    } catch (...) { return -1; }
 }
 
 double VideoProtocolRegistry::PollServedPos(ProtocolSession* s) {
     if (!s || !s->proto || !s->handle) return -1.0;
     // 旧协议 DLL 不认识此字段（宿主 api{} 初始化为 0）→ 安全回退 -1。
     if (!s->proto->api.poll_served_pos) return -1.0;
-    return s->proto->api.poll_served_pos(
-        reinterpret_cast<VPSession*>(s->handle));
+    try {
+        return s->proto->api.poll_served_pos(
+            reinterpret_cast<VPSession*>(s->handle));
+    } catch (...) { return -1.0; }
+}
+
+void VideoProtocolRegistry::ReportPlayPos(ProtocolSession* s,
+                                          double play_pos_sec) {
+    if (!s || !s->proto || !s->handle) return;
+    // 旧协议 DLL 不认识此字段（宿主 api{} 初始化为 0）→ 空操作。
+    if (!s->proto->api.report_play_pos) return;
+    try {
+        s->proto->api.report_play_pos(
+            reinterpret_cast<VPSession*>(s->handle), play_pos_sec);
+    } catch (...) {}
 }
 
 void VideoProtocolRegistry::Close(ProtocolSession*& s) {
     if (!s) return;
-    if (s->proto && s->handle) {
-        s->proto->api.close(reinterpret_cast<VPSession*>(s->handle));
+    ProtocolSession* doomed = s;
+    s = nullptr;   // 先置空，避免重入 Close 时二次释放
+    if (doomed->proto && doomed->handle) {
+        try {
+            doomed->proto->api.close(
+                reinterpret_cast<VPSession*>(doomed->handle));
+        } catch (...) {}
+        doomed->handle = nullptr;
     }
-    delete s;
-    s = nullptr;
+    delete doomed;
 }
 
 } // namespace ttplayer::video

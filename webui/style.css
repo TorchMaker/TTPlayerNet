@@ -476,6 +476,33 @@ img { display: block; }
   border-color: var(--accent);
 }
 
+/* 线路（源）下拉：只占一行，源多时不会铺开遮挡下面的剧集 */
+.episode-lines {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.episode-line-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+.episode-line-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--text);
+  background: var(--card);
+  text-overflow: ellipsis;
+}
+.episode-line-select:focus { outline: none; border-color: var(--accent); }
+
 .episode-list {
   display: flex;
   flex-wrap: wrap;

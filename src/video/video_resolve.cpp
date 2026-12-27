@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <regex>
 #include <stdexcept>
 
@@ -15,12 +16,21 @@ namespace ttplayer::video {
 namespace {
 
 // 媒体直链的扩展名白名单（与影视仓「能不能直接播」的判定一致）。
+// 必须按「去掉 query/fragment 后的路径后缀」匹配：旧实现 find() 扫全串，
+// ".ts" 会误中域名/参数（如 https://m.ts.example.com/page?id=1 被判成直链）。
 bool HasMediaExtension(const std::string& lower) {
+    std::string path = lower;
+    const size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path.resize(q);
     static const char* kExts[] = {".m3u8", ".mp4", ".flv", ".mkv", ".m4v",
                                    ".mov",  ".webm", ".ts", ".mp3", ".aac",
-                                   ".m4a",  ".avi", ".wmv", ".mpeg", ".mpg"};
-    for (const char* ext : kExts)
-        if (lower.find(ext) != std::string::npos) return true;
+                                   ".m4a",  ".avi", ".wmv", ".mpeg", ".mpg",
+                                   ".mpd"};
+    for (const char* ext : kExts) {
+        const size_t n = strlen(ext);
+        if (path.size() >= n && path.compare(path.size() - n, n, ext) == 0)
+            return true;
+    }
     return false;
 }
 

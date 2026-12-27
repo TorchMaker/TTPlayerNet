@@ -38,6 +38,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <thread>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -6396,6 +6397,18 @@ void PlayerWindow::LoadStoredPlaylist() {
     }
     // 「视频」栏目：不可删除，内容由观看历史生成（第一次启动时自动创建）。
     EnsureVideoPlaylist();
+    // 启动后台刷新视频列表：按每条历史的 site + detail_id 重新取详情，
+    // 把新更新的剧集合并进来（保留当前集与进度），完成后主窗刷新列表。
+    // 网络请求不能放 UI 线程；失败只记 history.log，不影响已有数据。
+    if (window_) {
+        const HWND notify = window_;
+        std::thread([notify] {
+            try {
+                ttplayer::video::RefreshVideoHistoryFromSites(notify);
+            } catch (...) {
+            }
+        }).detach();
+    }
     settings_.player.playlist_scan_count = static_cast<int>(playlists_.Size());
     settings_.player.active_playlist = static_cast<int>(playlists_.ActiveSlot());
     RefreshPlaylist();
@@ -6451,16 +6464,25 @@ void PlayerWindow::RefreshVideoPlaylist() {
         playlist::Track track;
         // 伪协议路径：只作为「这一行是视频」的标识，不交给音频解码器。
         track.path = std::filesystem::path(kVideoTrackScheme + entry.id);
+        // ★ 2026-12-16：列表标题只显示片名（视频列表的标题），不再拼
+        //   「· 第xx集」或线路名；文件属性里显示的大链接由 metadata
+        //   ttvideo.url 提供（当前集实际播放地址），伪协议 path 仅作内部标识。
         std::string title = core::WideToUtf8(entry.title);
         const bool has_episode =
             entry.current_index >= 0 &&
             entry.current_index < static_cast<int>(entry.episodes.size());
+        std::wstring play_url;
         if (has_episode) {
             const auto& episode =
                 entry.episodes[static_cast<std::size_t>(entry.current_index)];
-            if (!episode.title.empty()) {
-                if (!title.empty()) title += " · ";
-                title += core::WideToUtf8(episode.title);
+            play_url = episode.url;
+            if (play_url.empty()) {
+                for (const auto& src : episode.sources) {
+                    if (!src.url.empty()) {
+                        play_url = src.url;
+                        break;
+                    }
+                }
             }
         }
         track.title = title.empty() ? "视频" : title;
@@ -6468,6 +6490,8 @@ void PlayerWindow::RefreshVideoPlaylist() {
         // -1 = 不再尝试读时长/标签：伪协议路径不是本地文件，交给探针只会空跑。
         track.duration_ms = entry.duration_ms > 0 ? entry.duration_ms : -1;
         track.metadata.push_back({"ttvideo.id", core::WideToUtf8(entry.id)});
+        if (!play_url.empty())
+            track.metadata.push_back({"ttvideo.url", core::WideToUtf8(play_url)});
         list.Add(std::move(track));
     }
     playlists_.MarkDirty(*index);

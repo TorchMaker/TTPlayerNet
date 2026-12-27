@@ -2621,6 +2621,12 @@ LRESULT PlayerWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) 
         return ApplyMediaLibraryIndex(lparam);
     if (message == kMsgMediaLibraryChanged)
         return HandleMediaLibraryDirectoryChange(wparam, lparam);
+    // 启动后台刷新「视频」栏目完成：按最新的选集/集数重建列表行，
+    // 保证新更新的剧集能在列表里直接看到并继续追更。
+    if (message == ttplayer::video::kVideoHistoryRefreshedMessage) {
+        RefreshVideoPlaylist();
+        return 0;
+    }
     // 004616BD performs its final alpha loop synchronously and pumps only
     // WM_PAINT.  While its asynchronous equivalent is pending, reject every
     // externally routable state mutation so the state already persisted by
@@ -4180,9 +4186,17 @@ std::vector<HWND> PlayerWindow::RegisteredDragWindows() const {
     // 音乐窗（查看 → 音乐窗）也是皮肤窗口组的一员：它和其它辅助窗口一样有十像素
     // 磁吸，并且在边沿贴合时随主窗口一起移动。窗口不存在时返回 nullptr，会被下面
     // 的 IsWindow 过滤掉。
+    // ★ 2026-12-20：视频播放窗（独立 WS_POPUP）吸附到主窗后也要随主窗移动；
+    //   它不在 PlayerWindow 成员里，用类名找现有 HWND，贴合判定与其它辅助窗
+    //   同用 AreDragWindowsAttached（10px 吸附后边缘已精确对齐）。
+    HWND video_window = FindWindowW(L"TTPlayerVideoPlayerWnd", nullptr);
+    if (video_window &&
+        (!IsWindowVisible(video_window) || IsIconic(video_window)))
+        video_window = nullptr;
     for (const HWND candidate : {window_, lyric_window_, playlist_window_,
                                  equalizer_window_,
-                                 musicfree::MusicFreeBrowserWindow()}) {
+                                 musicfree::MusicFreeBrowserWindow(),
+                                 video_window}) {
         if (candidate && IsWindow(candidate) &&
             std::find(result.begin(), result.end(), candidate) == result.end()) {
             result.push_back(candidate);

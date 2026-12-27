@@ -842,6 +842,92 @@ VideoListing JpjEngine::ParseHome(AppRun& run, const json& root) {
     return listing;
 }
 
+// JPJ 的 VIP 线路会把多路片源合并进同一个 source_list：同一期既有 7 位日期
+// （2260128期，少写一个 0）又有 8 位日期（20260128期），部分日期还同时有
+// 完整「期」和拆分「上/下」版本。按 TVBox 的「线路内选集」语义，同一期只保留
+// 一个版本：优先完整「期」+ 8 位日期，其次完整「期」，再其次拆分版（只有上/下
+// 时两者都保留）。非「日期+期/上/下」格式（如 20260128第1期、第1场）不参与
+// 去重，避免误删多段节目。
+struct JpjEpisodeDedupeInfo {
+    std::string key;     // 归一化 8 位日期
+    bool eligible = false;
+    bool split = false;
+    int score = 0;
+};
+
+JpjEpisodeDedupeInfo ClassifyJpjEpisode(const std::string& name) {
+    JpjEpisodeDedupeInfo info;
+    std::string s = name;
+    while (!s.empty() && static_cast<unsigned char>(s.front()) <= ' ')
+        s.erase(s.begin());
+    while (!s.empty() && static_cast<unsigned char>(s.back()) <= ' ')
+        s.pop_back();
+    if (s.rfind("第", 0) == 0) s.erase(0, std::string("第").size());
+    std::size_t i = 0;
+    while (i < s.size() &&
+           std::isdigit(static_cast<unsigned char>(s[i])))
+        ++i;
+    if (i < 7 || i > 8) return info;
+    const std::string digits = s.substr(0, i);
+    const std::string suffix = s.substr(i);
+    const bool full = suffix.empty() || suffix == "期" ||
+                      suffix == "完整版" || suffix == "正片";
+    const bool split = suffix == "上" || suffix == "下" ||
+                       suffix == "上期" || suffix == "下期" ||
+                       suffix == "（一）" || suffix == "（二）" ||
+                       suffix == "（三）" || suffix == "（四）";
+    if (!full && !split) return info;
+    info.key = digits.size() == 7 ? "20" + digits.substr(1) : digits;
+    info.eligible = true;
+    info.split = split;
+    info.score = (full ? 10 : 1) + (digits.size() == 8 ? 2 : 0) +
+                 (suffix == "期" ? 1 : 0);
+    return info;
+}
+
+void DedupeJpjEpisodes(std::vector<VideoEpisode>* episodes) {
+    if (!episodes || episodes->size() < 2) return;
+    const std::size_t n = episodes->size();
+    std::vector<JpjEpisodeDedupeInfo> info(n);
+    for (std::size_t i = 0; i < n; ++i)
+        info[i] = ClassifyJpjEpisode((*episodes)[i].name);
+    std::vector<char> keep(n, 1);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!info[i].eligible) continue;
+        // 只处理第一次出现的 key，避免重复处理同组
+        bool seen_before = false;
+        for (std::size_t k = 0; k < i; ++k) {
+            if (info[k].eligible && info[k].key == info[i].key) {
+                seen_before = true;
+                break;
+            }
+        }
+        if (seen_before) continue;
+        std::vector<std::size_t> group;
+        bool has_full = false;
+        for (std::size_t j = i; j < n; ++j) {
+            if (info[j].eligible && info[j].key == info[i].key) {
+                group.push_back(j);
+                if (!info[j].split) has_full = true;
+            }
+        }
+        if (group.size() < 2 || !has_full) continue;   // 纯上/下拆分不合并
+        std::size_t best = group.front();
+        for (const std::size_t j : group) {
+            if (info[j].split) continue;
+            if (info[best].split || info[j].score > info[best].score)
+                best = j;
+        }
+        for (const std::size_t j : group)
+            if (j != best) keep[j] = 0;
+    }
+    std::vector<VideoEpisode> out;
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+        if (keep[i]) out.push_back(std::move((*episodes)[i]));
+    *episodes = std::move(out);
+}
+
 VideoDetail JpjEngine::ParseDetail(AppRun& run, const json& root,
                                    const VideoItem& item) {
     VideoDetail detail;
@@ -887,6 +973,7 @@ VideoDetail JpjEngine::ParseDetail(AppRun& run, const json& root,
                     line.episodes.push_back(std::move(episode));
                 }
             }
+            DedupeJpjEpisodes(&line.episodes);
             if (!line.episodes.empty()) detail.lines.push_back(std::move(line));
         }
         if (!detail.lines.empty()) break;

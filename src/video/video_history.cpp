@@ -1,6 +1,8 @@
 #include "ttplayer/video/video_history.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -14,6 +16,7 @@
 
 #include "ttplayer/core/text.h"
 #include "ttplayer/video/video_cms.h"
+#include "ttplayer/video/video_resolve.h"
 #include "ttplayer/video/video_source_manager.h"
 
 namespace ttplayer::video {
@@ -396,6 +399,53 @@ bool FindVideoHistory(const std::wstring& id, VideoHistoryEntry* out) {
 
 namespace {
 
+// 豆瓣资料页（豆瓣片单源给的 sharing_url / subject 页）：不是播放页。
+// 历史里如果存的是这种地址，重新解析后仍要拦住，不能打开一个只能显示
+// 「已跳过」的播放窗。
+bool IsDoubanReferenceUrl(const std::wstring& url) {
+    if (url.empty()) return false;
+    const std::string u = ToUtf8(url);
+    if (IsDirectMediaUrl(u)) return false;
+    std::string lower;
+    lower.reserve(u.size());
+    for (unsigned char c : u) lower.push_back(static_cast<char>(tolower(c)));
+    return lower.find("douban.com") != std::string::npos ||
+           lower.find("doubanapp.com") != std::string::npos;
+}
+
+bool IsUnplayableHistoryUrl(const std::wstring& url) {
+    if (url.empty()) return true;
+    if (IsDoubanReferenceUrl(url)) return true;
+    return IsCloudShareUrl(ToUtf8(url));
+}
+
+bool LineHasPlayableEpisode(const VideoLine& line) {
+    for (const auto& ep : line.episodes) {
+        if (!IsUnplayableHistoryUrl(ToWide(ep.url))) return true;
+    }
+    return false;
+}
+
+void FilterPlayableLines(VideoDetail* detail) {
+    if (!detail) return;
+    detail->lines.erase(
+        std::remove_if(detail->lines.begin(), detail->lines.end(),
+                       [](const VideoLine& line) {
+                           return !LineHasPlayableEpisode(line);
+                       }),
+        detail->lines.end());
+}
+
+std::string NormalizeTitleForMatch(std::string s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        out.push_back(static_cast<char>(tolower(c)));
+    }
+    return out;
+}
+
 // 与 bridge_cmds_video.cpp 的 BuildPlayerEpisodes 同口径：以 pick_line 为基准
 // 取集名/地址，并按相同下标汇总其它线路的地址（保证换集后仍可切换源）。
 std::vector<VideoPlayerEpisode> BuildEpisodesForLine(
@@ -431,7 +481,283 @@ std::vector<VideoPlayerEpisode> BuildEpisodesForLine(
     return out;
 }
 
+// 只替换某条历史的选集/线路/封面，保留当前集、进度与 updated_at。
+// 重新 LoadLocked + SaveLocked：刷新期间用户可能正在播放并写入进度，
+// 不能拿启动时读到的旧快照整体覆盖。
+bool ApplyRefreshedEpisodes(const std::wstring& id,
+                            std::vector<VideoPlayerEpisode> episodes,
+                            const std::wstring& line,
+                            const std::wstring& cover,
+                            const std::wstring& old_url,
+                            const std::wstring& old_title,
+                            const std::wstring& new_site = {},
+                            const std::wstring& new_detail = {}) {
+    if (id.empty() || episodes.empty()) return false;
+    bool ok = false;
+    std::size_t ep_count = 0;
+    int current = 0;
+    try {
+        {
+            std::lock_guard<std::mutex> lk(g_mutex);
+            auto entries = LoadLocked();
+            auto it = std::find_if(entries.begin(), entries.end(),
+                                   [&id](const VideoHistoryEntry& e) {
+                                       return e.id == id;
+                                   });
+            if (it == entries.end()) return false;
+
+            int mapped = -1;
+            if (!old_url.empty()) {
+                for (std::size_t i = 0; i < episodes.size(); ++i) {
+                    if (episodes[i].url == old_url) {
+                        mapped = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            if (mapped < 0 && !old_title.empty()) {
+                for (std::size_t i = 0; i < episodes.size(); ++i) {
+                    if (episodes[i].title == old_title) {
+                        mapped = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            // 集数映射变化：旧集在新列表里找不到（按 url / 集名都定位不到）或
+            // 映射到了不同下标 → 旧进度属于别的集，必须清零，否则续播会跳错位置。
+            const bool mapped_by_key = mapped >= 0;
+            if (mapped < 0) {
+                mapped = std::clamp(it->current_index, 0,
+                                    static_cast<int>(episodes.size()) - 1);
+            }
+            const bool mapping_changed =
+                !mapped_by_key || mapped != it->current_index;
+            it->episodes = std::move(episodes);
+            it->current_index = mapped;
+            if (mapping_changed) {
+                it->position_ms = 0;
+                it->duration_ms = 0;
+            }
+            if (!line.empty()) it->line = line;
+            if (!cover.empty()) it->cover = cover;
+            // 跨源回退找到真正可播的源时，把 site/detail 一并改成实际源，
+            // 否则下次刷新/打开仍会拿豆瓣片单源去解析并失败。
+            if (!new_site.empty()) it->site = new_site;
+            if (!new_detail.empty()) it->detail_id = new_detail;
+            ep_count = it->episodes.size();
+            current = it->current_index;
+            ok = SaveLocked(entries);
+        }
+    } catch (...) {
+        return false;
+    }
+    // 日志在锁外写：VideoHistoryLog 内部也锁 g_mutex（Windows 临界区虽可重入，
+    // 但不依赖这个实现细节）。
+    VideoHistoryLog(std::string("REFRESH apply ok=") + (ok ? "1" : "0") +
+                    " id=" + ToUtf8(id) +
+                    " eps=" + std::to_string(ep_count) +
+                    " cur=" + std::to_string(current));
+    return ok;
+}
+
 }  // namespace
+
+int RefreshVideoHistoryFromSites(HWND notify) {
+    static std::atomic<bool> refreshing{false};
+    bool expected = false;
+    if (!refreshing.compare_exchange_strong(expected, true)) return 0;
+    struct ResetFlag {
+        std::atomic<bool>& flag;
+        ~ResetFlag() { flag.store(false); }
+    } reset{refreshing};
+
+    std::vector<VideoHistoryEntry> entries;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        entries = LoadLocked();
+    }
+    if (entries.empty()) return 0;
+
+    VideoSourceManager mgr(RuntimeDir());
+    musicfree::NetworkConfig net;
+    net.user_agent =
+        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        L"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    mgr.SetNetworkConfig(std::move(net));
+    mgr.LoadCached();
+    const auto sites = mgr.AllSites();
+
+    int scanned = 0;
+    int updated = 0;
+    for (const auto& entry : entries) {
+        if (entry.site.empty() || entry.detail_id.empty()) continue;
+        ++scanned;
+        const VideoSite* site = nullptr;
+        for (const auto& s : sites) {
+            if (ToWide(s.key) == entry.site || ToWide(s.name) == entry.site) {
+                site = &s;
+                break;
+            }
+        }
+        if (!site) {
+            VideoHistoryLog("REFRESH site-miss id=" + ToUtf8(entry.id) +
+                            " site=" + ToUtf8(entry.site));
+            continue;
+        }
+        VideoItem item;
+        item.id = ToUtf8(entry.detail_id);
+        item.title = ToUtf8(entry.title);
+        item.site_key = site->key;
+        VideoSite use_site = *site;
+        VideoDetail detail;
+        try {
+            detail = FetchDetail(*site, item, mgr.network());
+        } catch (const std::exception& e) {
+            VideoHistoryLog(std::string("REFRESH fetch-fail id=") +
+                            ToUtf8(entry.id) + " " + e.what());
+            continue;
+        } catch (...) {
+            VideoHistoryLog("REFRESH fetch-fail id=" + ToUtf8(entry.id));
+            continue;
+        }
+        if (detail.id.empty()) detail.id = item.id;
+
+        auto filter_playable_lines = [](VideoDetail* d) {
+            if (!d) return;
+            d->lines.erase(
+                std::remove_if(d->lines.begin(), d->lines.end(),
+                               [](const VideoLine& line) {
+                                   return !LineHasPlayableEpisode(line);
+                               }),
+                d->lines.end());
+        };
+        filter_playable_lines(&detail);
+
+        // ★ 2026-12-16：历史里的 site 可能还是「豆瓣片单源」（详情只有
+        //   豆瓣资料页），真正播放时是桥层跨源找的其它站。刷新时若原站
+        //   剔除死线路后没有可播线路，按片名找其它可播源，并把 site/detail
+        //   一并改写成实际源，避免下次打开又从豆瓣源失败。
+        bool source_changed = false;
+        if (detail.lines.empty()) {
+            const std::string want =
+                NormalizeTitleForMatch(ToUtf8(entry.title));
+            const std::string cur_key =
+                site->key.empty() ? site->name : site->key;
+            constexpr int kMaxAltSites = 24;
+            int tried = 0;
+            for (const auto& s : sites) {
+                if (tried >= kMaxAltSites) break;
+                const std::string sk = s.key.empty() ? s.name : s.key;
+                if (sk == cur_key) continue;
+                ++tried;
+                try {
+                    const VideoListing listing = FetchSearch(
+                        s, ToUtf8(entry.title), 1, mgr.network());
+                    const VideoItem* hit = nullptr;
+                    for (const auto& it : listing.items) {
+                        if (NormalizeTitleForMatch(it.title) == want) {
+                            hit = &it;
+                            break;
+                        }
+                    }
+                    if (!hit) continue;
+                    VideoDetail alt;
+                    try {
+                        alt = FetchDetail(s, *hit, mgr.network());
+                    } catch (...) {
+                        continue;
+                    }
+                    if (alt.id.empty()) alt.id = hit->id;
+                    filter_playable_lines(&alt);
+                    if (alt.lines.empty()) continue;
+                    use_site = s;
+                    detail = std::move(alt);
+                    source_changed = true;
+                    VideoHistoryLog("REFRESH cross-source id=" +
+                                    ToUtf8(entry.id) + " -> " + s.name);
+                    break;
+                } catch (...) {
+                }
+            }
+        }
+        if (detail.lines.empty()) {
+            VideoHistoryLog("REFRESH skip no-playable id=" +
+                            ToUtf8(entry.id));
+            continue;
+        }
+
+        int pick = -1;
+        for (std::size_t li = 0; li < detail.lines.size(); ++li) {
+            if (ToWide(detail.lines[li].name) == entry.line) {
+                pick = static_cast<int>(li);
+                break;
+            }
+        }
+        if (pick < 0) {
+            for (std::size_t li = 0; li < detail.lines.size(); ++li) {
+                if (!detail.lines[li].episodes.empty() &&
+                    !detail.lines[li].episodes.front().url.empty()) {
+                    pick = static_cast<int>(li);
+                    break;
+                }
+            }
+        }
+        auto episodes = BuildEpisodesForLine(detail, use_site, pick);
+        if (episodes.empty()) continue;
+
+        // 允许刷新后的集数少于旧记录：JPJ VIP 线路会把多路片源合并成同一期
+        // 的多个版本（7 位日期/8 位日期、完整「期」/拆分「上/下」），
+        // DedupeJpjEpisodes 去重后集数会从 114 降到约 62；豆瓣/网盘死线路
+        // 已在上面 FilterPlayableLines 剔光并 continue，不需要靠集数拦截。
+
+        bool changed = source_changed ||
+                       episodes.size() != entry.episodes.size();
+        if (!changed) {
+            for (std::size_t i = 0; i < episodes.size(); ++i) {
+                if (episodes[i].title != entry.episodes[i].title ||
+                    episodes[i].url != entry.episodes[i].url) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        const std::wstring new_cover = ToWide(detail.pic);
+        if (!changed && (new_cover.empty() || new_cover == entry.cover)) continue;
+
+        std::wstring old_url;
+        std::wstring old_title;
+        if (entry.current_index >= 0 &&
+            entry.current_index < static_cast<int>(entry.episodes.size())) {
+            const auto& old =
+                entry.episodes[static_cast<std::size_t>(entry.current_index)];
+            old_url = old.url;
+            old_title = old.title;
+        }
+        const std::wstring new_line =
+            pick >= 0 ? ToWide(detail.lines[static_cast<std::size_t>(pick)].name)
+                      : std::wstring();
+        const std::wstring new_site =
+            source_changed
+                ? ToWide(use_site.key.empty() ? use_site.name : use_site.key)
+                : std::wstring();
+        const std::wstring new_detail =
+            source_changed
+                ? (detail.id.empty() ? entry.detail_id : ToWide(detail.id))
+                : std::wstring();
+        if (ApplyRefreshedEpisodes(entry.id, std::move(episodes), new_line,
+                                   new_cover, old_url, old_title,
+                                   new_site, new_detail)) {
+            ++updated;
+        }
+    }
+
+    VideoHistoryLog("REFRESH done scanned=" + std::to_string(scanned) +
+                    " updated=" + std::to_string(updated));
+    if (notify && IsWindow(notify))
+        PostMessageW(notify, kVideoHistoryRefreshedMessage,
+                     static_cast<WPARAM>(updated), 0);
+    return updated;
+}
 
 bool OpenVideoFromHistory(const std::wstring& id, HWND owner,
                           const skin::BrowserSkin* browser_skin) {
@@ -456,9 +782,18 @@ bool OpenVideoFromHistory(const std::wstring& id, HWND owner,
                     .url.empty();
     };
 
+    auto current_is_douban = [&entry] {
+        if (entry.current_index < 0 ||
+            entry.current_index >= static_cast<int>(entry.episodes.size()))
+            return false;
+        return IsDoubanReferenceUrl(
+            entry.episodes[static_cast<std::size_t>(entry.current_index)].url);
+    };
+
     bool re_resolved = false;
-    if (!usable() && !entry.site.empty()) {
-        // 保存的直链全失效 / 历史里没有选集：按站点详情重新解析一次。
+    if ((!usable() || current_is_douban()) && !entry.site.empty()) {
+        // 保存的直链全失效 / 历史里没有选集 / 当前是豆瓣资料页：
+        // 按站点详情重新解析一次，拿到可播线路。
         try {
             VideoSourceManager mgr(RuntimeDir());
             musicfree::NetworkConfig net;
@@ -484,7 +819,53 @@ bool OpenVideoFromHistory(const std::wstring& id, HWND owner,
                 item.id = ToUtf8(entry.detail_id);
                 item.title = ToUtf8(entry.title);
                 item.site_key = site.key;
-                const VideoDetail detail = FetchDetail(site, item, mgr.network());
+                VideoDetail detail = FetchDetail(site, item, mgr.network());
+                if (detail.id.empty()) detail.id = item.id;
+                FilterPlayableLines(&detail);
+
+                // 原站详情剔除豆瓣/网盘后没有可播线路（历史 site 还是
+                // 豆瓣片单源）：按片名跨源找一个可播源，并把 site/detail
+                // 改写成实际源保存回去。
+                bool source_changed = false;
+                if (detail.lines.empty()) {
+                    const std::string want =
+                        NormalizeTitleForMatch(ToUtf8(entry.title));
+                    const std::string cur_key =
+                        site.key.empty() ? site.name : site.key;
+                    const auto all_sites = mgr.AllSites();
+                    constexpr int kMaxAltSites = 24;
+                    int tried = 0;
+                    for (const auto& s : all_sites) {
+                        if (tried >= kMaxAltSites) break;
+                        const std::string sk = s.key.empty() ? s.name : s.key;
+                        if (sk == cur_key) continue;
+                        ++tried;
+                        try {
+                            const VideoListing listing = FetchSearch(
+                                s, ToUtf8(entry.title), 1, mgr.network());
+                            const VideoItem* hit = nullptr;
+                            for (const auto& it : listing.items) {
+                                if (NormalizeTitleForMatch(it.title) == want) {
+                                    hit = &it;
+                                    break;
+                                }
+                            }
+                            if (!hit) continue;
+                            VideoDetail alt = FetchDetail(s, *hit, mgr.network());
+                            if (alt.id.empty()) alt.id = hit->id;
+                            FilterPlayableLines(&alt);
+                            if (alt.lines.empty()) continue;
+                            site = s;
+                            detail = std::move(alt);
+                            source_changed = true;
+                            VideoHistoryLog("RESOLVE cross-source id=" +
+                                            ToUtf8(id) + " -> " + s.name);
+                            break;
+                        } catch (...) {
+                        }
+                    }
+                }
+
                 int pick = -1;
                 for (std::size_t li = 0; li < detail.lines.size(); ++li) {
                     if (ToWide(detail.lines[li].name) == entry.line) {
@@ -514,6 +895,11 @@ bool OpenVideoFromHistory(const std::wstring& id, HWND owner,
                     if (!detail.pic.empty()) entry.cover = ToWide(detail.pic);
                     if (pick >= 0)
                         entry.line = ToWide(detail.lines[static_cast<std::size_t>(pick)].name);
+                    if (source_changed) {
+                        entry.site = ToWide(site.key.empty() ? site.name
+                                                             : site.key);
+                        entry.detail_id = ToWide(detail.id);
+                    }
                     re_resolved = true;
                 }
             }
@@ -527,6 +913,36 @@ bool OpenVideoFromHistory(const std::wstring& id, HWND owner,
     if (!usable()) {
         VideoHistoryLog("OPEN no-playable id=" + ToUtf8(id));
         return false;
+    }
+    // 当前集是豆瓣资料页时，优先在同集的其它线路里找可播地址；没有就换到
+    // 最近的可播集。仍然找不到则返回 false，让播放列表提示换片源，而不是
+    // 打开一个只能显示「已跳过」的播放窗。
+    {
+        auto make_playable = [](VideoPlayerEpisode& ep) {
+            if (!IsDoubanReferenceUrl(ep.url)) return true;
+            for (const auto& src : ep.sources) {
+                if (!IsDoubanReferenceUrl(src.url)) {
+                    ep.url = src.url;
+                    if (!src.name.empty()) ep.line = src.name;
+                    return true;
+                }
+            }
+            return false;
+        };
+        const int count = static_cast<int>(entry.episodes.size());
+        int chosen = -1;
+        for (int offset = 0; offset < count; ++offset) {
+            const int i = (entry.current_index + offset) % count;
+            if (make_playable(entry.episodes[static_cast<std::size_t>(i)])) {
+                chosen = i;
+                break;
+            }
+        }
+        if (chosen < 0) {
+            VideoHistoryLog("OPEN douban-only id=" + ToUtf8(id));
+            return false;
+        }
+        entry.current_index = chosen;
     }
     if (re_resolved) UpsertVideoHistory(entry);
 

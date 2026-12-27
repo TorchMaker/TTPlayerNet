@@ -39,10 +39,12 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "ttplayer/video/video_protocol_api.h"
@@ -58,6 +60,8 @@ namespace {
 HMODULE g_self = nullptr;
 std::mutex g_ws_mtx;
 int g_ws_ref = 0;
+std::atomic<int> g_web_live_conns{0};
+constexpr int kWebMaxLiveConns = 12;
 
 // ───────────────────────── 字符串工具 ─────────────────────────
 
@@ -335,15 +339,41 @@ std::string ExtractJsonMediaUrl(const std::string& body) {
     return {};
 }
 
-// 解析出的直链是否可当作最终媒体地址（TVBox 用长度阈值判定有效）。
+// 解析出的直链是否可当作最终媒体地址：
+//   · 路径后缀必须是媒体后缀；或
+//   · 无后缀 CDN 直链（路径足够长且不含页面/脚本类后缀）。
+// 旧实现用 find() 扫整个 URL，".ts" 之类会误中域名/参数，更会把
+// 解析接口返回的 HTML 页面（*.html / *.php / 错误页）当成直链。
 bool IsValidResolvedUrl(const std::string& u) {
     if (!StartsHttp(u)) return false;
-    static const char* kExt[] = {".m3u8", ".mp4", ".flv", ".ts", ".m4v",
-                                 ".mov", ".webm", ".m3u"};
     const std::string low = Lower(u);
-    for (const char* e : kExt)
-        if (low.find(e) != std::string::npos) return true;
-    return u.size() > 40;  // 部分接口返回无后缀的 CDN 直链
+    std::string path = low;
+    const size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path.resize(q);
+    auto ends_with = [](const std::string& x, const char* ext) {
+        const size_t n = strlen(ext);
+        return x.size() >= n && x.compare(x.size() - n, n, ext) == 0;
+    };
+    static const char* kMedia[] = {".m3u8", ".mp4", ".flv", ".ts", ".m4v",
+                                   ".mov", ".webm", ".m3u", ".mkv", ".mpd",
+                                   ".avi", ".m4a", ".mp3"};
+    for (const char* e : kMedia)
+        if (ends_with(path, e)) return true;
+    static const char* kBad[] = {".html", ".htm", ".php", ".asp", ".aspx",
+                                 ".jsp", ".js", ".json", ".xml", ".css",
+                                 ".jpg", ".jpeg", ".png", ".gif", ".webp",
+                                 ".svg", ".ico", ".txt"};
+    for (const char* e : kBad)
+        if (ends_with(path, e)) return false;
+    // 路径里带页面后缀（如 /play/xxx.html?url=...m3u8）同样不是直链
+    for (const char* e : kBad)
+        if (path.find(e) != std::string::npos) return false;
+    // 无后缀 CDN 直链：路径够长（排除站点根路径/短链接）
+    const size_t scheme = path.find("://");
+    const size_t slash = scheme == std::string::npos ? std::string::npos
+                                                      : path.find('/', scheme + 3);
+    const size_t path_len = slash == std::string::npos ? 0 : path.size() - slash;
+    return path_len > 40;
 }
 
 // ───────────────────────── 失败源诊断日志 ─────────────────────────
@@ -383,6 +413,7 @@ struct ParseEndpoint {
     std::string name;
     std::string url;
     int type = 0;   // 0=嗅探（跳过）1=JSON 2=HTML 3=直链前缀
+    std::string header;  // ext.header 附加请求头（"K: V\r\n..." 形式）
 };
 
 // 把 \uXXXX 的码点按 UTF-8 追加。解析接口常把 URL 里的 & 转义成 \u0026，
@@ -517,6 +548,70 @@ void ParseOptions(const wchar_t* options, std::vector<ParseEndpoint>* out) {
                 ep.url = JsonStringField(obj, "url");
                 ep.name = JsonStringField(obj, "name");
                 ep.type = JsonIntField(obj, "type");
+                // ext.header：字符串或对象 {"User-Agent":"..."} → "K: V\r\n"
+                const size_t xp = obj.find("\"ext\"");
+                if (xp != std::string::npos) {
+                    const size_t hb = obj.find("\"header\"", xp);
+                    if (hb != std::string::npos) {
+                        size_t vp = obj.find(':', hb + 8);
+                        if (vp != std::string::npos) {
+                            ++vp;
+                            while (vp < obj.size() && (obj[vp]==' '||obj[vp]=='\t')) ++vp;
+                            if (vp < obj.size() && obj[vp] == '"') {
+                                ++vp;
+                                std::string val;
+                                while (vp < obj.size()) {
+                                    const char c = obj[vp];
+                                    if (c == '\\' && vp + 1 < obj.size()) {
+                                        const char n = obj[vp + 1];
+                                        if (n == 'n' || n == 'r' || n == 't') {
+                                            val += (n == 't') ? '\t' : (n == 'n' ? '\n' : '\r');
+                                            vp += 2;
+                                        } else {
+                                            val += n;
+                                            vp += 2;
+                                        }
+                                        continue;
+                                    }
+                                    if (c == '"') break;
+                                    val += c;
+                                    ++vp;
+                                }
+                                ep.header = val;
+                                ReplaceAll(&ep.header, "\\r\\n", "\r\n");
+                                ReplaceAll(&ep.header, "\\n", "\r\n");
+                            } else if (vp < obj.size() && obj[vp] == '{') {
+                                // 对象：逐对取 "Key":"Value"
+                                int depth = 0; size_t end = vp;
+                                for (; end < obj.size(); ++end) {
+                                    if (obj[end] == '{') ++depth;
+                                    else if (obj[end] == '}') { --depth; if (depth == 0) { ++end; break; } }
+                                }
+                                std::string hobj = obj.substr(vp, end - vp);
+                                size_t q = 0;
+                                while ((q = hobj.find('"', q)) != std::string::npos) {
+                                    const size_t ke = hobj.find('"', q + 1);
+                                    if (ke == std::string::npos) break;
+                                    const std::string k = hobj.substr(q + 1, ke - q - 1);
+                                    size_t c = hobj.find(':', ke + 1);
+                                    if (c == std::string::npos) break;
+                                    size_t vs = c + 1;
+                                    while (vs < hobj.size() && (hobj[vs]==' '||hobj[vs]=='\t')) ++vs;
+                                    if (vs < hobj.size() && hobj[vs] == '"') {
+                                        const size_t ve = hobj.find('"', vs + 1);
+                                        if (ve == std::string::npos) break;
+                                        const std::string v = hobj.substr(vs + 1, ve - vs - 1);
+                                        if (!k.empty() && !v.empty())
+                                            ep.header += k + ": " + v + "\r\n";
+                                        q = ve + 1;
+                                    } else {
+                                        q = c + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (!ep.url.empty() && ep.type != 0) out->push_back(std::move(ep));
                 obj_begin = std::string::npos;
             }
@@ -524,22 +619,44 @@ void ParseOptions(const wchar_t* options, std::vector<ParseEndpoint>* out) {
     }
 }
 
-// 按 TVBox 约定拼解析接口请求地址。
+// URL 百分号编码（TVBox buildParseUrl 用 encodeURIComponent，未保留字符全部转义）。
+std::string PctEncode(const std::string& in) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() * 3);
+    for (unsigned char c : in) {
+        const bool keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                          c == '.' || c == '~';
+        if (keep) {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += kHex[(c >> 4) & 0xF];
+            out += kHex[c & 0xF];
+        }
+    }
+    return out;
+}
+
+// 按 TVBox 约定拼解析接口请求地址：raw 一律 encodeURIComponent 后插入，
+// 否则 raw 里的 & ? # 会截断解析接口自身的参数（旧实现直接字符串替换）。
 std::string BuildParseRequest(const ParseEndpoint& ep, const std::string& raw) {
     std::string t = ep.url;
+    const std::string enc = PctEncode(raw);
     const size_t brace = t.find("{url}");
     if (brace != std::string::npos) {
-        t.replace(brace, 5, raw);
+        t.replace(brace, 5, enc);
         return t;
     }
     const size_t pct = t.find("%s");
     if (pct != std::string::npos) {
-        t.replace(pct, 2, raw);
+        t.replace(pct, 2, enc);
         return t;
     }
-    if (ep.type == 3) return t + raw;       // 直链前缀
+    if (ep.type == 3) return t + raw;       // 直链前缀：不编码
     const char sep = t.find('?') == std::string::npos ? '?' : '&';
-    return t + sep + "url=" + raw;
+    return t + sep + "url=" + enc;
 }
 
 // ───────────────────────── WinHTTP ─────────────────────────
@@ -659,7 +776,8 @@ HINTERNET MakeRequest(HINTERNET con, const std::wstring& path, bool https,
 // 抓文本（解析接口返回 / 播放页 HTML），最多 max_bytes，跟随 ≤4 跳重定向。
 bool HttpGetText(const std::wstring& url, const std::wstring& ua,
                  const std::wstring& ref, int timeout_ms, size_t max_bytes,
-                 std::string* body, DWORD* out_status) {
+                 std::string* body, DWORD* out_status,
+                 const std::wstring& extra_hdr = L"") {
     body->clear();
     if (out_status) *out_status = 0;
     UrlParts u{};
@@ -681,7 +799,7 @@ bool HttpGetText(const std::wstring& url, const std::wstring& ua,
         if (!con) break;
         HINTERNET req = MakeRequest(con, u.path, u.https, L"");
         if (!req) { WinHttpCloseHandle(con); break; }
-        const std::wstring hdr = RefererHeader(ref);
+        const std::wstring hdr = RefererHeader(ref) + extra_hdr;
         if (!WinHttpSendRequest(
                 req,
                 hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr.c_str(),
@@ -1057,6 +1175,110 @@ void StreamForward(SOCKET c, const std::wstring& url, const std::wstring& ua,
     WinHttpCloseHandle(ses);
 }
 
+// ───────────────────── 解析接口历史成功率（持久化） ─────────────────────
+struct ParseStat { int ok = 0; int fail = 0; };
+std::mutex g_pstat_mtx;
+std::map<std::string, ParseStat> g_pstat;
+bool g_pstat_loaded = false;
+
+std::wstring ParseStatsPath() {
+    wchar_t exe[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return {};
+    const std::wstring p(exe);
+    const size_t s = p.find_last_of(L"\\/");
+    if (s == std::wstring::npos) return {};
+    return p.substr(0, s) + L"\\video\\parse_stats.txt";
+}
+
+void LoadParseStatsLocked() {
+    if (g_pstat_loaded) return;
+    g_pstat_loaded = true;
+    const std::wstring path = ParseStatsPath();
+    if (path.empty()) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return;
+    char line[4096];
+    while (fgets(line, sizeof(line), f)) {
+        std::string l(line);
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+        const size_t t1 = l.find('\t');
+        const size_t t2 = t1 == std::string::npos ? std::string::npos : l.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos) continue;
+        ParseStat st;
+        st.ok = atoi(l.substr(0, t1).c_str());
+        st.fail = atoi(l.substr(t1 + 1, t2 - t1 - 1).c_str());
+        const std::string url = l.substr(t2 + 1);
+        if (!url.empty()) g_pstat[url] = st;
+    }
+    std::fclose(f);
+}
+
+void SaveParseStatsLocked() {
+    const std::wstring path = ParseStatsPath();
+    if (path.empty()) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return;
+    for (const auto& kv : g_pstat) {
+        std::fprintf(f, "%d\t%d\t%s\n", kv.second.ok, kv.second.fail,
+                     kv.first.c_str());
+    }
+    std::fclose(f);
+}
+
+void RecordParseStat(const std::string& url, bool ok) {
+    if (url.empty()) return;
+    std::lock_guard<std::mutex> lk(g_pstat_mtx);
+    LoadParseStatsLocked();
+    ParseStat& st = g_pstat[url];
+    if (ok) ++st.ok; else ++st.fail;
+    SaveParseStatsLocked();
+}
+
+// 播放页里的 <meta http-equiv="refresh" content="0;url=..."> 或
+// location.href / location.replace 跳转目标。
+std::string ExtractPageRedirect(const std::string& page, const std::string& base) {
+    const std::string low = Lower(page);
+    size_t p = low.find("http-equiv");
+    while (p != std::string::npos) {
+        const size_t tag_end = low.find('>', p);
+        if (tag_end == std::string::npos) break;
+        std::string tag = page.substr(p, tag_end - p);
+        std::string tlow = Lower(tag);
+        if (tlow.find("refresh") != std::string::npos) {
+            const size_t u = tlow.find("url=");
+            if (u != std::string::npos) {
+                size_t b = u + 4;
+                while (b < tag.size() && (tag[b] == ' ' || tag[b] == '\'' || tag[b] == '"')) ++b;
+                size_t e = b;
+                while (e < tag.size() && tag[e] != '"' && tag[e] != '\'' &&
+                       tag[e] != '>' && tag[e] != ' ')
+                    ++e;
+                if (e > b) {
+                    std::string r = tag.substr(b, e - b);
+                    ReplaceAll(&r, "&amp;", "&");
+                    return JoinUrl(base, r);
+                }
+            }
+        }
+        p = low.find("http-equiv", p + 10);
+    }
+    for (const char* pat : {"location.href", "location.replace", "window.location"}) {
+        size_t q = low.find(pat);
+        if (q == std::string::npos) continue;
+        size_t eq = low.find_first_of("=(", q);
+        if (eq == std::string::npos) continue;
+        size_t b = eq + 1;
+        while (b < page.size() && (page[b] == ' ' || page[b] == '\'' || page[b] == '"')) ++b;
+        if (b >= page.size()) continue;
+        const char qc = (page[b - 1] == '"' || page[b - 1] == '\'') ? page[b - 1] : '"';
+        size_t e = page.find(qc, b);
+        if (e == std::string::npos || e <= b) continue;
+        std::string r = page.substr(b, e - b);
+        if (StartsHttp(r) || (!r.empty() && r[0] == '/')) return JoinUrl(base, r);
+    }
+    return {};
+}
+
 // ───────────────────────── 会话状态 ─────────────────────────
 
 struct WebState {
@@ -1135,6 +1357,9 @@ bool DelegateToHls(const std::shared_ptr<WebState>& st,
 }
 
 void ResolveThread(const std::shared_ptr<WebState>& st) {
+    // 解析线程里任何异常都必须就地吞掉并置失败状态，否则 std::terminate
+    // 会直接结束整个播放器进程（2026-12-08 健壮性加固）。
+    try {
     const std::string raw = WideToUtf8(st->origin);
     std::string media;
     std::string detail;
@@ -1145,90 +1370,8 @@ void ResolveThread(const std::shared_ptr<WebState>& st) {
     // 解析起点：成功日志里记总耗时用
     const auto t_start = std::chrono::steady_clock::now();
 
-    // ① 配置里的 parses（影视仓解析接口）+ 内置兜底，按 TVBox「超级解析」策略：
-    //    所有接口并行竞速，先返回有效直链者胜（不再串行挨个试到第 6 个就放弃）。
-    std::vector<ParseEndpoint> all = st->parses;
-    {
-        std::vector<std::string> seen;
-        std::vector<ParseEndpoint> dedup;
-        for (auto& ep : all) {
-            if (ep.url.empty()) continue;
-            const std::string key = std::to_string(ep.type) + "|" + ep.url;
-            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-            seen.push_back(key);
-            dedup.push_back(std::move(ep));
-        }
-        all = std::move(dedup);
-    }
-
-    std::atomic<bool> done{false};
-    std::mutex pmtx;
-    std::string pdetail;
-    std::string pmedia;
-    std::string pwho;
-    const size_t total = all.size();
-    std::atomic<int> tried{0};      // 已真正发起请求的接口数
-    std::atomic<int> skipped{0};    // 因 done/stop 没发起请求的接口数（区别于「试了失败」）
-    const std::wstring kBrowserUA =
-        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        L"(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-
-    auto try_one = [&](const ParseEndpoint& ep, size_t idx) {
-        if (st->stop.load() || done.load()) {
-            skipped.fetch_add(1);   // 已有结果/已停止：这条没试过，不是试了失败
-            return;
-        }
-        tried.fetch_add(1);
-        std::string body;
-        DWORD status = 0;
-        const std::wstring req = Utf8ToWide(BuildParseRequest(ep, raw));
-        const bool ok = HttpGetText(req, kBrowserUA, st->referer, per_req,
-                                    2 * 1024 * 1024, &body, &status);
-        const std::string tag =
-            "接口[" + (ep.name.empty() ? std::to_string(idx + 1) : ep.name) + "]";
-        if (ok && status >= 200 && status < 300) {
-            // type1 先按 JSON 取 url；type2/HTML 再退化到全文扫描。
-            std::string found = ExtractJsonMediaUrl(body);
-            if (found.empty()) found = ExtractMediaUrl(body);
-            if (!found.empty() && found != raw && IsValidResolvedUrl(found)) {
-                std::lock_guard<std::mutex> lk(pmtx);
-                if (!done.exchange(true)) {
-                    pmedia = found;
-                    pwho = tag;
-                }
-                return;
-            }
-            std::lock_guard<std::mutex> lk(pmtx);
-            pdetail += tag + "未返回直链; ";
-        } else {
-            std::lock_guard<std::mutex> lk(pmtx);
-            pdetail += tag + "请求失败(HTTP " + std::to_string(status) + "); ";
-        }
-    };
-
-    std::vector<std::thread> workers;
-    for (size_t i = 0; i < total; ++i) {
-        if (st->stop.load() || done.load()) {
-            skipped.fetch_add(static_cast<int>(total - i));   // 剩余接口没发起
-            break;
-        }
-        workers.emplace_back(try_one, all[i], i);
-        if (workers.size() >= 16) {
-            workers.front().join();
-            workers.erase(workers.begin());
-        }
-    }
-    for (auto& w : workers)
-        if (w.joinable()) w.join();
-
-    if (!pmedia.empty()) {
-        media = pmedia;
-        detail = pwho;
-    } else {
-        detail = pdetail;
-    }
-
-    // ② 直接抓播放页 / 分享页 HTML 里的内嵌直链。
+    // ① 先直接抓播放页 / 分享页 HTML 里的内嵌直链（TVBox tryDirect 同款）：
+    //    解析接口经常返回 HTML 错误页/空壳，先看页面本身能不能直接拿到直链。
     if (media.empty() && !st->stop.load() && GetTickCount() <= deadline) {
         std::string page;
         DWORD status = 0;
@@ -1334,12 +1477,160 @@ void ResolveThread(const std::shared_ptr<WebState>& st) {
                     }
                 }
             }
+            // 页面跳转：<meta refresh> / location.href 指向的下一跳（最多再抓 1 层）
+            if (media.empty()) {
+                const std::string jump = ExtractPageRedirect(page, raw);
+                if (!jump.empty() && jump != raw && StartsHttp(jump)) {
+                    std::string page2;
+                    DWORD st2 = 0;
+                    if (HttpGetText(Utf8ToWide(jump), st->ua, st->referer,
+                                    per_req, 1024 * 1024, &page2, &st2)) {
+                        media = ExtractMediaUrl(page2);
+                        if (media.empty()) {
+                            std::string rel = ExtractRelativeMediaUrl(page2);
+                            if (!rel.empty()) media = JoinUrl(jump, rel);
+                        }
+                        if (media.empty()) media = ExtractBase64DecodedUrl(page2);
+                        page_info += "页面跳转 " + jump.substr(0, 120) +
+                                     " -> HTTP " + std::to_string(st2) + "\n";
+                    }
+                }
+            }
+            // 严格校验：页面/脚本/HTML 地址绝不能当直链
+            if (!media.empty() && !IsValidResolvedUrl(media)) media.clear();
             if (media.empty())
                 detail += "播放页(HTTP " + std::to_string(status) +
                           ")里没有内嵌直链";
         } else {
             detail += "播放页抓取失败(HTTP " + std::to_string(status) + ")";
         }
+    }
+
+
+
+    // ② 配置里的 parses（影视仓解析接口）：先按 flag/历史成功率排序，再分批并发。
+    std::vector<ParseEndpoint> all = st->parses;
+    {
+        std::vector<std::string> seen;
+        std::vector<ParseEndpoint> dedup;
+        for (auto& ep : all) {
+            if (ep.url.empty()) continue;
+            const std::string key = std::to_string(ep.type) + "|" + ep.url;
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            dedup.push_back(std::move(ep));
+        }
+        all = std::move(dedup);
+    }
+    // 排序：按 flag 梯队（type1 JSON → type2 HTML → type3 直链前缀）+ 历史
+    // 成功率（Laplace 平滑）降序，优先试靠谱接口；无历史默认 0.5。
+    {
+        std::lock_guard<std::mutex> lk(g_pstat_mtx);
+        LoadParseStatsLocked();
+        std::stable_sort(all.begin(), all.end(),
+                         [](const ParseEndpoint& a, const ParseEndpoint& b) {
+                             auto tier = [](int t) {
+                                 return t == 1 ? 0 : (t == 2 ? 1 : 2);
+                             };
+                             const int ta = tier(a.type), tb = tier(b.type);
+                             if (ta != tb) return ta < tb;
+                             auto rate = [](const std::string& u) {
+                                 auto it = g_pstat.find(u);
+                                 if (it == g_pstat.end()) return 0.5;
+                                 const int n = it->second.ok + it->second.fail;
+                                 return n <= 0 ? 0.5
+                                               : (it->second.ok + 1.0) / (n + 2.0);
+                             };
+                             const double ra = rate(a.url), rb = rate(b.url);
+                             if (ra != rb) return ra > rb;
+                             return a.url < b.url;
+                         });
+    }
+
+    std::atomic<bool> done{false};
+    std::mutex pmtx;
+    std::string pdetail;
+    std::string pmedia;
+    std::string pwho;
+    const size_t total = all.size();
+    std::atomic<int> tried{0};      // 已真正发起请求的接口数
+    std::atomic<int> skipped{0};    // 因 done/stop 没发起请求的接口数（区别于「试了失败」）
+    const std::wstring kBrowserUA =
+        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        L"(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    auto try_one = [&](const ParseEndpoint& ep, size_t idx) {
+      try {
+        if (st->stop.load() || done.load()) {
+            skipped.fetch_add(1);   // 已有结果/已停止：这条没试过，不是试了失败
+            return;
+        }
+        tried.fetch_add(1);
+        std::string body;
+        DWORD status = 0;
+        const std::wstring req = Utf8ToWide(BuildParseRequest(ep, raw));
+        // TVBox 约定：解析接口请求默认 Referer = 接口自身地址，并携带 ext.header
+        const bool ok = HttpGetText(req, kBrowserUA, Utf8ToWide(ep.url),
+                                    per_req, 2 * 1024 * 1024, &body, &status,
+                                    Utf8ToWide(ep.header));
+        const std::string tag =
+            "接口[" + (ep.name.empty() ? std::to_string(idx + 1) : ep.name) + "]";
+        if (ok && status >= 200 && status < 300) {
+            // type1 先按 JSON 取 url；type2/HTML 再退化到全文扫描。
+            std::string found = ExtractJsonMediaUrl(body);
+            if (found.empty()) found = ExtractMediaUrl(body);
+            if (!found.empty() && found != raw && IsValidResolvedUrl(found)) {
+                RecordParseStat(ep.url, true);
+                std::lock_guard<std::mutex> lk(pmtx);
+                if (!done.exchange(true)) {
+                    pmedia = found;
+                    pwho = tag;
+                }
+                return;
+            }
+            RecordParseStat(ep.url, false);
+            std::lock_guard<std::mutex> lk(pmtx);
+            pdetail += tag + "未返回直链; ";
+        } else {
+            RecordParseStat(ep.url, false);
+            std::lock_guard<std::mutex> lk(pmtx);
+            pdetail += tag + "请求失败(HTTP " + std::to_string(status) + "); ";
+        }
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(pmtx);
+        pdetail += "接口异常: " + std::string(e.what()) + "; ";
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(pmtx);
+        pdetail += "接口异常: unknown; ";
+      }
+    };
+
+    // 分批并发（每批 4 个）：旧实现一口气 16 并发把弱网/解析站打爆，且
+    // 命中后仍有十几个请求在飞。按排序结果逐批试，命中即停。
+    const size_t kBatch = 4;
+    for (size_t base = 0; base < total; base += kBatch) {
+        if (st->stop.load() || done.load() || GetTickCount() > deadline) {
+            skipped.fetch_add(static_cast<int>(total - base));
+            break;
+        }
+        std::vector<std::thread> batch;
+        const size_t end = std::min(total, base + kBatch);
+        for (size_t i = base; i < end; ++i) {
+            if (st->stop.load() || done.load()) {
+                skipped.fetch_add(1);
+                continue;
+            }
+            batch.emplace_back(try_one, all[i], i);
+        }
+        for (auto& w : batch)
+            if (w.joinable()) w.join();
+    }
+
+    if (!pmedia.empty()) {
+        media = pmedia;
+        detail = pwho;
+    } else {
+        detail = pdetail;
     }
 
     {
@@ -1420,6 +1711,22 @@ void ResolveThread(const std::shared_ptr<WebState>& st) {
         }
     }
     st->cv.notify_all();
+    } catch (const std::exception& e) {
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            st->failed.store(true);
+            st->error = Utf8ToWide(std::string("EXC resolve: ") + e.what());
+        }
+        AppendProtoFailLog("EXC resolve: " + std::string(e.what()) + "\n");
+        st->cv.notify_all();
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            st->failed.store(true);
+            st->error = L"EXC resolve: unknown";
+        }
+        st->cv.notify_all();
+    }
 }
 
 void HandleConn(const std::shared_ptr<WebState>& st, SOCKET c) {
@@ -1487,9 +1794,44 @@ void HandleConn(const std::shared_ptr<WebState>& st, SOCKET c) {
 
 void AcceptLoop(const std::shared_ptr<WebState>& st) {
     while (!st->stop.load()) {
-        SOCKET c = accept(st->listener, nullptr, nullptr);
-        if (c == INVALID_SOCKET) break;
-        std::thread([st, c] { HandleConn(st, c); }).detach();
+        SOCKET c = INVALID_SOCKET;
+        bool counted = false;
+        try {
+            c = accept(st->listener, nullptr, nullptr);
+            if (c == INVALID_SOCKET) break;
+            if (g_web_live_conns.load() >= kWebMaxLiveConns) {
+                AppendProtoFailLog("WEB ACCEPT 并发上限，拒绝新连接\n");
+                closesocket(c);
+                continue;
+            }
+            g_web_live_conns.fetch_add(1);
+            counted = true;
+            std::thread([st, c] {
+                struct ConnGuard {
+                    ~ConnGuard() { g_web_live_conns.fetch_sub(1); }
+                } guard;
+                try {
+                    HandleConn(st, c);
+                } catch (const std::exception& e) {
+                    AppendProtoFailLog(std::string("EXC conn: ") + e.what() + "\n");
+                    closesocket(c);
+                } catch (...) {
+                    AppendProtoFailLog("EXC conn: unknown\n");
+                    closesocket(c);
+                }
+            }).detach();
+            counted = false;
+        } catch (const std::exception& e) {
+            if (counted) g_web_live_conns.fetch_sub(1);
+            if (c != INVALID_SOCKET) closesocket(c);
+            AppendProtoFailLog(std::string("EXC accept: ") + e.what() + "\n");
+            Sleep(100);
+        } catch (...) {
+            if (counted) g_web_live_conns.fetch_sub(1);
+            if (c != INVALID_SOCKET) closesocket(c);
+            AppendProtoFailLog("EXC accept: unknown\n");
+            Sleep(100);
+        }
     }
 }
 
@@ -1513,24 +1855,53 @@ bool LooksLikeDirectMedia(const std::wstring& url) {
 int VpApiVersion() { return VP_PROTOCOL_API_VERSION; }
 
 void VpInfo(VPProtocolInfo* out) {
-    out->name = L"WEB";
-    out->vendor = L"TTPlayer built-in (web page -> direct media / parses)";
-    out->api_version = VP_PROTOCOL_API_VERSION;
+    if (!out) return;
+    try {
+        out->name = L"WEB";
+        out->vendor = L"TTPlayer built-in (web page -> direct media / parses)";
+        out->api_version = VP_PROTOCOL_API_VERSION;
+    } catch (...) {}
 }
 
 int VpProbe(const wchar_t* url) {
     if (!url || !*url) return 0;
+    try {
     const std::wstring u(url);
     const std::string low = Lower(WideToUtf8(u));
     if (low.rfind("http://", 0) != 0 && low.rfind("https://", 0) != 0)
         return 0;
     if (LooksLikeDirectMedia(u)) return 0;   // 直链交给其它协议 / MF
     return 60;                               // 网页播放地址
+    } catch (...) {
+        return 0;
+    }
+}
+
+// 会话句柄生命周期保护：Poll* 与 Close 可能来自不同线程，旧实现
+// Close 先 delete 句柄，轮询再用就是 use-after-free。登记后 Close 先摘除，
+// 已取到 shared_ptr 的轮询安全继续，Close 等线程退出才 delete。
+std::mutex g_web_sessions_mtx;
+std::unordered_set<std::shared_ptr<WebState>*> g_web_live_sessions;
+
+std::shared_ptr<WebState> GetWebSession(VPSession* s) {
+    if (!s) return {};
+    std::lock_guard<std::mutex> lk(g_web_sessions_mtx);
+    auto* holder = reinterpret_cast<std::shared_ptr<WebState>*>(s);
+    if (!g_web_live_sessions.count(holder)) return {};
+    return *holder;
+}
+
+void WebJoinNoThrow(std::thread& t) {
+    if (!t.joinable()) return;
+    try { t.join(); } catch (...) {}
 }
 
 VPSession* VpOpen(const wchar_t* url, const VPHttpConfig* cfg,
                   wchar_t* out_media_url, int cch_media_url) {
     if (!url || !*url || !out_media_url || cch_media_url <= 0) return nullptr;
+    std::shared_ptr<WebState> st;
+    bool ws_inited = false;
+    try {
     if (VpProbe(url) <= 0) return nullptr;
     {
         std::lock_guard<std::mutex> lk(g_ws_mtx);
@@ -1539,8 +1910,9 @@ VPSession* VpOpen(const wchar_t* url, const VPHttpConfig* cfg,
             if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return nullptr;
         }
         ++g_ws_ref;
+        ws_inited = true;
     }
-    auto st = std::make_shared<WebState>();
+    st = std::make_shared<WebState>();
     st->origin = url;
     st->ua = cfg && cfg->user_agent ? cfg->user_agent : L"";
     st->referer = cfg && cfg->referer ? cfg->referer : L"";
@@ -1576,12 +1948,39 @@ VPSession* VpOpen(const wchar_t* url, const VPHttpConfig* cfg,
 
     st->resolve_th = std::thread(ResolveThread, st);
     st->accept_th = std::thread(AcceptLoop, st);
-    return reinterpret_cast<VPSession*>(new std::shared_ptr<WebState>(st));
+    auto* holder = new std::shared_ptr<WebState>(st);
+    {
+        std::lock_guard<std::mutex> lk(g_web_sessions_mtx);
+        g_web_live_sessions.insert(holder);
+    }
+    return reinterpret_cast<VPSession*>(holder);
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC open: ") + e.what() + "\n");
+    } catch (...) {
+        AppendProtoFailLog("EXC open: unknown\n");
+    }
+    if (st) {
+        st->stop.store(true);
+        if (st->listener != INVALID_SOCKET) {
+            closesocket(st->listener);
+            st->listener = INVALID_SOCKET;
+        }
+        st->cv.notify_all();
+        WebJoinNoThrow(st->resolve_th);
+        WebJoinNoThrow(st->accept_th);
+        st.reset();
+    }
+    if (ws_inited) {
+        std::lock_guard<std::mutex> lk(g_ws_mtx);
+        if (--g_ws_ref == 0) WSACleanup();
+    }
+    return nullptr;
 }
 
 int VpPoll(VPSession* s, wchar_t* out_err, int cch_err) {
-    if (!s) return VP_POLL_ERROR;
-    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
+    try {
+    auto st = GetWebSession(s);
+    if (!st) return VP_POLL_ERROR;
     if (st->failed.load() || st->stop.load()) {
         std::lock_guard<std::mutex> lk(st->mtx);
         if (out_err && cch_err > 0) {
@@ -1602,54 +2001,108 @@ int VpPoll(VPSession* s, wchar_t* out_err, int cch_err) {
         return state;
     }
     return VP_POLL_READY;
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC poll: ") + e.what() + "\n");
+        return VP_POLL_ERROR;
+    } catch (...) {
+        return VP_POLL_ERROR;
+    }
 }
 
 // web 协议把 m3u8 委托给 ttp_v_hls.dll 摊平成 TS 本地流（via_hls）。缓冲数据
 // 只有内部 HLS 会话知道，这里把它的 poll_buffering/poll_buffered 透传给宿主，
 // 否则宿主拿到的 web 会话没有这两个 API → 进度条缓冲段永远不显示（ahead=-1）。
 int VpPollBuffering(VPSession* s) {
-    if (!s) return -1;
-    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
-    if (st && st->via_hls && st->hls_session && st->hls_api.poll_buffering)
-        return st->hls_api.poll_buffering(st->hls_session);
+    try {
+        auto st = GetWebSession(s);
+        if (st && st->via_hls && st->hls_session && st->hls_api.poll_buffering)
+            return st->hls_api.poll_buffering(st->hls_session);
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC poll_buffering: ") + e.what() + "\n");
+    } catch (...) {}
     return -1;
 }
 
 int VpPollBuffered(VPSession* s) {
-    if (!s) return -1;
-    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
-    if (st && st->via_hls && st->hls_session && st->hls_api.poll_buffered)
-        return st->hls_api.poll_buffered(st->hls_session);
+    try {
+        auto st = GetWebSession(s);
+        if (st && st->via_hls && st->hls_session && st->hls_api.poll_buffered)
+            return st->hls_api.poll_buffered(st->hls_session);
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC poll_buffered: ") + e.what() + "\n");
+    } catch (...) {}
     return -1;
 }
 
 // 实际服务分片起点（媒体秒）：透传给内部 HLS 会话，供宿主校正 seek 后
 // MF 回退关键帧造成的进度偏差。
 double VpPollServedPos(VPSession* s) {
-    if (!s) return -1.0;
-    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
-    if (st && st->via_hls && st->hls_session && st->hls_api.poll_served_pos)
-        return st->hls_api.poll_served_pos(st->hls_session);
+    try {
+        auto st = GetWebSession(s);
+        if (st && st->via_hls && st->hls_session && st->hls_api.poll_served_pos)
+            return st->hls_api.poll_served_pos(st->hls_session);
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC poll_served: ") + e.what() + "\n");
+    } catch (...) {}
     return -1.0;
+}
+
+// 宿主上报真实显示位置：透传给内部 HLS 会话，让逐出保护线/缓冲统计
+// 跟随真实播放位置，而不是被 MF 预读冲到片尾的服务前沿。
+void VpReportPlayPos(VPSession* s, double pos_sec) {
+    try {
+        auto st = GetWebSession(s);
+        if (st && st->via_hls && st->hls_session && st->hls_api.report_play_pos)
+            st->hls_api.report_play_pos(st->hls_session, pos_sec);
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC report_play_pos: ") + e.what() + "\n");
+    } catch (...) {}
 }
 
 void VpClose(VPSession* s) {
     if (!s) return;
-    const auto st = *reinterpret_cast<std::shared_ptr<WebState>*>(s);
-    delete reinterpret_cast<std::shared_ptr<WebState>*>(s);
-    st->stop.store(true);
-    if (st->listener != INVALID_SOCKET) {
-        closesocket(st->listener);
-        st->listener = INVALID_SOCKET;
+    auto* holder = reinterpret_cast<std::shared_ptr<WebState>*>(s);
+    std::shared_ptr<WebState> st;
+    {
+        std::lock_guard<std::mutex> lk(g_web_sessions_mtx);
+        auto it = g_web_live_sessions.find(holder);
+        if (it == g_web_live_sessions.end()) return;   // 重复 Close
+        st = *holder;
+        g_web_live_sessions.erase(it);
     }
-    st->cv.notify_all();
-    if (st->resolve_th.joinable()) st->resolve_th.join();
-    if (st->accept_th.joinable()) st->accept_th.join();
-    if (st->hls_session && st->hls_api.close)
-        st->hls_api.close(st->hls_session);
-    if (st->hls_mod) FreeLibrary(st->hls_mod);
-    std::lock_guard<std::mutex> lk(g_ws_mtx);
-    if (--g_ws_ref == 0) WSACleanup();
+    bool ws_inited = g_ws_ref > 0;
+    try {
+        st->stop.store(true);
+        if (st->listener != INVALID_SOCKET) {
+            closesocket(st->listener);
+            st->listener = INVALID_SOCKET;
+        }
+        st->cv.notify_all();
+        WebJoinNoThrow(st->resolve_th);
+        WebJoinNoThrow(st->accept_th);
+        if (st->hls_session && st->hls_api.close) {
+            try { st->hls_api.close(st->hls_session); } catch (...) {}
+            st->hls_session = nullptr;
+        }
+        if (st->hls_mod) {
+            FreeLibrary(st->hls_mod);
+            st->hls_mod = nullptr;
+        }
+    } catch (const std::exception& e) {
+        AppendProtoFailLog(std::string("EXC close: ") + e.what() + "\n");
+    } catch (...) {
+        AppendProtoFailLog("EXC close: unknown\n");
+    }
+    delete holder;
+    st.reset();
+    if (ws_inited) {
+        std::lock_guard<std::mutex> lk(g_ws_mtx);
+        int left = --g_ws_ref;
+        if (left <= 0) {
+            g_ws_ref = 0;
+            WSACleanup();
+        }
+    }
 }
 
 } // namespace
@@ -1657,16 +2110,21 @@ void VpClose(VPSession* s) {
 extern "C" __declspec(dllexport)
 HRESULT WINAPI ttpGetVideoProtocol(VPProtocolApi* out) {
     if (!out) return E_POINTER;
-    out->api_version = VpApiVersion;
-    out->info = VpInfo;
-    out->probe = VpProbe;
-    out->open = VpOpen;
-    out->poll = VpPoll;
-    out->close = VpClose;
-    out->poll_buffering = VpPollBuffering;
-    out->poll_buffered = VpPollBuffered;
-    out->poll_served_pos = VpPollServedPos;
-    return S_OK;
+    try {
+        out->api_version = VpApiVersion;
+        out->info = VpInfo;
+        out->probe = VpProbe;
+        out->open = VpOpen;
+        out->poll = VpPoll;
+        out->close = VpClose;
+        out->poll_buffering = VpPollBuffering;
+        out->poll_buffered = VpPollBuffered;
+        out->poll_served_pos = VpPollServedPos;
+        out->report_play_pos = VpReportPlayPos;
+        return S_OK;
+    } catch (...) {
+        return E_FAIL;
+    }
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {

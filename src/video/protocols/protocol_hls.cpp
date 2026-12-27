@@ -28,6 +28,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <nlohmann/json.hpp>
 #include <bcrypt.h>
 
 #include <algorithm>
@@ -47,6 +48,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "ttplayer/video/video_protocol_api.h"
@@ -59,6 +61,11 @@
 #pragma comment(linker, "/EXPORT:ttpGetVideoProtocol=_ttpGetVideoProtocol@4")
 
 namespace {
+
+// 单个 HTTP 响应上限：大于 64MB 的分片/列表视为异常，直接拒绝。
+// 放在文件前部供 HttpGet 使用；缓存字节预算在下方缓存区定义。
+constexpr std::uint64_t kMaxSegmentBytes =
+    64ULL * 1024ULL * 1024ULL;
 
 // ───────────────────────── 字符串工具 ─────────────────────────
 
@@ -185,6 +192,7 @@ struct HttpResult {
     bool ok = false;
     DWORD status = 0;
     std::vector<std::uint8_t> body;
+    std::wstring final_url;
 };
 
 bool IsRedirect(DWORD s) {
@@ -236,118 +244,212 @@ std::wstring EscapeNonAsciiUrl(const std::wstring& url) {
     return AsciiToWide(out);
 }
 
-// 通用 GET：跟随重定向（≤4 跳，跨协议重建连接）。
-bool HttpGet(const std::wstring& url, const std::wstring& user_agent,
-             const std::wstring& referer, int timeout_ms, HttpResult* out) {
+// 解析相对重定向 Location（支持 //host/x、/x、../x、sub/x 以及完整 URL）。
+std::wstring HlsResolveRedirect(const std::wstring& cur_url, const std::wstring& loc_in) {
+    std::wstring loc = loc_in;
+    while (!loc.empty() && (loc.front() == L' ' || loc.front() == L'\t')) loc.erase(loc.begin());
+    if (loc.rfind(L"http://", 0) == 0 || loc.rfind(L"https://", 0) == 0) return loc;
+    const size_t sp = cur_url.find(L"://");
+    if (sp == std::wstring::npos) return {};
+    const std::wstring scheme = cur_url.substr(0, sp);
+    const size_t auth_start = sp + 3;
+    const size_t slash_pos = cur_url.find(L'/', auth_start);
+    const std::wstring origin = slash_pos == std::wstring::npos ? cur_url : cur_url.substr(0, slash_pos);
+    if (loc.rfind(L"//", 0) == 0) return scheme + L":" + loc;
+    std::wstring full;
+    if (!loc.empty() && loc[0] == L'/') {
+        full = origin + loc;
+    } else {
+        std::wstring base_path = slash_pos == std::wstring::npos ? L"/" : cur_url.substr(slash_pos);
+        const size_t q = base_path.find_first_of(L"?#");
+        if (q != std::wstring::npos) base_path.resize(q);
+        const size_t last_s = base_path.find_last_of(L'/');
+        const std::wstring dir = last_s == std::wstring::npos ? L"/" : base_path.substr(0, last_s + 1);
+        full = origin + dir + loc;
+    }
+    // 规范化路径里的 ./ 与 ../
+    const size_t fp = full.find(L"://");
+    if (fp == std::wstring::npos) return full;
+    const size_t p_start = full.find(L'/', fp + 3);
+    if (p_start == std::wstring::npos) return full;
+    const size_t p_end = full.find_first_of(L"?#", p_start);
+    const std::wstring path_part = full.substr(p_start, p_end == std::wstring::npos ? std::wstring::npos : p_end - p_start);
+    std::wstring suffix = p_end == std::wstring::npos ? L"" : full.substr(p_end);
+    std::vector<std::wstring> segs;
+    size_t pos = 0;
+    while (pos <= path_part.size()) {
+        size_t sl = path_part.find(L'/', pos);
+        if (sl == std::wstring::npos) sl = path_part.size();
+        std::wstring seg = path_part.substr(pos, sl - pos);
+        if (seg == L"..") { if (!segs.empty()) segs.pop_back(); }
+        else if (!seg.empty() && seg != L".") segs.push_back(seg);
+        if (sl == path_part.size()) break;
+        pos = sl + 1;
+    }
+    std::wstring norm = L"/";
+    for (size_t i = 0; i < segs.size(); ++i) { if (i) norm += L'/'; norm += segs[i]; }
+    return full.substr(0, p_start) + norm + suffix;
+}
+
+bool HttpGetRaw(const std::wstring& url_in, const std::wstring& user_agent,
+                const std::wstring& referer, int timeout_ms, HttpResult* out,
+                bool no_proxy,
+                const std::map<std::wstring, std::wstring>* extra_headers = nullptr) {
     out->ok = false;
     out->status = 0;
     out->body.clear();
+    out->final_url = url_in;
 
-    URL_COMPONENTSW uc{};
-    uc.dwStructSize = sizeof(uc);
-    uc.dwHostNameLength = 1;
-    uc.dwUrlPathLength = 1;
-    uc.dwExtraInfoLength = 1;
-    if (!WinHttpCrackUrl(EscapeNonAsciiUrl(url).c_str(), 0, 0, &uc)) return false;
-    bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
-    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
-    if (uc.dwExtraInfoLength && uc.lpszExtraInfo)
-        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-    if (path.empty()) path = L"/";
-    // TVBox 播放地址常带 `#集名` 片段（如 .../index.m3u8#第02集）。片段属于
-    // 客户端语义，绝不能进请求行，否则服务端按字面路径找 → 404 播不了。
-    if (const size_t hf = path.find(L'#'); hf != std::wstring::npos)
-        path.resize(hf);
+    std::wstring cur_url = url_in.substr(0, url_in.find(L'#'));
+    for (int hop = 0; hop < 5; ++hop) {
+        const std::wstring wurl = EscapeNonAsciiUrl(cur_url);
+        URL_COMPONENTSW uc{};
+        uc.dwStructSize = sizeof(uc);
+        uc.dwHostNameLength = 1;
+        uc.dwUrlPathLength = 1;
+        uc.dwExtraInfoLength = 1;
+        if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return false;
+        const bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+        const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+        std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+        if (uc.dwExtraInfoLength && uc.lpszExtraInfo)
+            path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+        if (path.empty()) path = L"/";
+        if (const size_t hf = path.find(L'#'); hf != std::wstring::npos) path.resize(hf);
 
-    HINTERNET ses = WinHttpOpen(
-        // 真实 CDN（dytt/非凡/量子…）对非浏览器 UA 直接 403，默认必须是浏览器 UA。
-        user_agent.empty()
-            ? L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              L"(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            : user_agent.c_str(),
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) return false;
-    const int to = timeout_ms > 0 ? timeout_ms : 8000;
-    WinHttpSetTimeouts(ses, to, to, to, to);
+        HINTERNET ses = WinHttpOpen(
+            user_agent.empty()
+                ? L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  L"(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                : user_agent.c_str(),
+            no_proxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!ses) return false;
+        const int to = timeout_ms > 0 ? timeout_ms : 8000;
+        WinHttpSetTimeouts(ses, to, to, to, to);
 
-    HINTERNET con = WinHttpConnect(
-        ses, host.c_str(), uc.nPort ? uc.nPort : (https ? 443 : 80), 0);
-    bool done = false;
-    for (int hop = 0; hop < 5 && con && !done && !out->status; ++hop) {
+        HINTERNET con = WinHttpConnect(ses, host.c_str(),
+                                       uc.nPort ? uc.nPort : (https ? 443 : 80), 0);
+        if (!con) { WinHttpCloseHandle(ses); return false; }
         HINTERNET req = OpenGetRequest(con, path, https, nullptr);
-        if (!req) break;
-        const wchar_t* ref =
-            referer.empty() ? WINHTTP_NO_REFERER : referer.c_str();
+        if (!req) {
+            WinHttpCloseHandle(con);
+            WinHttpCloseHandle(ses);
+            return false;
+        }
+        // WinHttpSendRequest / AddRequestHeaders 的 lpstrHeaders 必须是完整 "Header: value\r\n"。
+        // 以前直接把 referer 值塞进去等于没带 Referer（发成了名为 https 的畸形头）。
+        std::wstring hdrs;
+        if (!referer.empty()) hdrs += L"Referer: " + referer + L"\r\n";
+        if (extra_headers) {
+            for (const auto& kv : *extra_headers) {
+                const std::wstring& k = kv.first;
+                if (k.empty() || kv.second.empty()) continue;
+                std::wstring kl = k;
+                for (auto& ch : kl) ch = towlower(ch);
+                if (kl == L"user-agent" || kl == L"referer" || kl == L"host" ||
+                    kl == L"connection" || kl == L"content-length" || kl == L"range")
+                    continue;
+                hdrs += k + L": " + kv.second + L"\r\n";
+            }
+        }
+        if (!hdrs.empty()) {
+            WinHttpAddRequestHeaders(req, hdrs.c_str(), static_cast<DWORD>(-1),
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        }
+        DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
         const bool sent =
-            WinHttpSendRequest(req, ref, ref ? -1L : 0L,
+            WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
             WinHttpReceiveResponse(req, nullptr);
-        if (!sent) { WinHttpCloseHandle(req); break; }
+        if (!sent) {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(con);
+            WinHttpCloseHandle(ses);
+            return false;   // status 保持 0：传输层失败，外层会走 no_proxy 回退
+        }
         DWORD status = 0, sz = sizeof(status);
-        WinHttpQueryHeaders(
-            req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
-            WINHTTP_NO_HEADER_INDEX);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
         if (IsRedirect(status)) {
             wchar_t loc[4096]{};
             DWORD ls = sizeof(loc);
-            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, loc, &ls,
-                                    WINHTTP_NO_HEADER_INDEX)) {
-                std::wstring next = loc;
-                if (next.find(L"http") != 0) {
-                    std::wstring base =
-                        url.substr(0, url.find(L'/', url.find(L"://") + 3));
-                    next = base + next;
-                }
-                WinHttpCloseHandle(req);
-                URL_COMPONENTSW uc2{};
-                uc2.dwStructSize = sizeof(uc2);
-                uc2.dwHostNameLength = 1;
-                uc2.dwUrlPathLength = 1;
-                uc2.dwExtraInfoLength = 1;
-                if (WinHttpCrackUrl(EscapeNonAsciiUrl(next).c_str(), 0, 0, &uc2)) {
-                    https = uc2.nScheme == INTERNET_SCHEME_HTTPS;
-                    host.assign(uc2.lpszHostName, uc2.dwHostNameLength);
-                    path.assign(uc2.lpszUrlPath, uc2.dwUrlPathLength);
-                    if (uc2.dwExtraInfoLength && uc2.lpszExtraInfo)
-                        path.append(uc2.lpszExtraInfo, uc2.dwExtraInfoLength);
-                    if (path.empty()) path = L"/";
-                    if (const size_t hf = path.find(L'#');
-                        hf != std::wstring::npos) path.resize(hf);
-                    WinHttpCloseHandle(con);
-                    con = WinHttpConnect(
-                        ses, host.c_str(),
-                        uc2.nPort ? uc2.nPort : (https ? 443 : 80), 0);
-                }
-                continue;
+            std::wstring next;
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    loc, &ls, WINHTTP_NO_HEADER_INDEX) && ls > 2) {
+                next = HlsResolveRedirect(cur_url, std::wstring(loc, (ls - 2) / sizeof(wchar_t)));
             }
             WinHttpCloseHandle(req);
-            break;
+            WinHttpCloseHandle(con);
+            WinHttpCloseHandle(ses);
+            if (next.empty() || next == cur_url) return false;
+            cur_url = next;
+            out->final_url = cur_url;
+            continue;
         }
         out->status = status;
+        out->final_url = cur_url;
+        bool done = false;
         if (status >= 200 && status < 300) {
+            DWORD cl = 0, clsz = sizeof(cl);
+            const bool have_cl = WinHttpQueryHeaders(
+                req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &cl, &clsz, WINHTTP_NO_HEADER_INDEX);
+            if (have_cl) {
+                if (cl > kMaxSegmentBytes) {
+                    ErrLog("HTTPGET 响应过大 bytes=%lu url=%s\n",
+                           static_cast<unsigned long>(cl), WideToAscii(url_in).substr(0, 200).c_str());
+                    WinHttpCloseHandle(req);
+                    WinHttpCloseHandle(con);
+                    WinHttpCloseHandle(ses);
+                    return false;
+                }
+                out->body.reserve(cl);
+            }
+            bool too_big = false;
             for (;;) {
                 DWORD avail = 0;
                 if (!WinHttpQueryDataAvailable(req, &avail) || !avail) break;
                 std::vector<std::uint8_t> chunk(avail);
                 DWORD got = 0;
-                if (!WinHttpReadData(req, chunk.data(), avail, &got) || !got)
-                    break;
+                if (!WinHttpReadData(req, chunk.data(), avail, &got) || !got) break;
                 chunk.resize(got);
+                if (out->body.size() + got > kMaxSegmentBytes) { too_big = true; break; }
                 out->body.insert(out->body.end(), chunk.begin(), chunk.end());
             }
-            out->ok = true;
-            done = true;
+            if (!too_big && !out->body.empty()) {
+                out->ok = true;
+                done = true;
+            }
         }
         WinHttpCloseHandle(req);
+        WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+        return done;
     }
-    if (con) WinHttpCloseHandle(con);
-    WinHttpCloseHandle(ses);
-    DBG("HTTPGET status=%d ok=%d bodysize=%zu urlend\n", (int)out->status, (int)out->ok, out->body.size());
-    return out->ok;
+    return false;
+}
+
+bool HttpGet(const std::wstring& url, const std::wstring& user_agent,
+             const std::wstring& referer, int timeout_ms, HttpResult* out,
+             bool no_proxy = false,
+             const std::map<std::wstring, std::wstring>* extra_headers = nullptr) {
+    if (HttpGetRaw(url, user_agent, referer, timeout_ms, out, no_proxy, extra_headers))
+        return true;
+    // 默认代理不可达（或代理出口 IP 被源站拒绝导致 status=0）→ 直连回退重试一次。
+    if (!no_proxy) {
+        if (HttpGetRaw(url, user_agent, referer, timeout_ms, out, true, extra_headers))
+            return true;
+    }
+    // 若带 Referer 被 403 拒绝，部分 CDN 要求「无 Referer」访问 → 去 Referer 再试一次。
+    if (out->status == 403 && !referer.empty()) {
+        if (HttpGetRaw(url, user_agent, L"", timeout_ms, out, no_proxy, extra_headers))
+            return true;
+        if (!no_proxy && HttpGetRaw(url, user_agent, L"", timeout_ms, out, true, extra_headers))
+            return true;
+    }
+    return false;
 }
 
 // 探测分片大小：Range: bytes=0-0 → 206 时取 Content-Range 的 total；
@@ -390,10 +492,13 @@ bool HttpProbeSize(const std::wstring& url, const std::wstring& user_agent,
                         : nullptr;
     bool ok = false;
     if (req) {
-        const wchar_t* ref =
-            referer.empty() ? WINHTTP_NO_REFERER : referer.c_str();
-        if (WinHttpSendRequest(req, ref, ref ? -1L : 0L,
-                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        const std::wstring ref_hdr =
+            referer.empty() ? std::wstring() : (L"Referer: " + referer + L"\r\n");
+        if (WinHttpSendRequest(
+                req,
+                ref_hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : ref_hdr.c_str(),
+                ref_hdr.empty() ? 0 : static_cast<DWORD>(-1),
+                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
             WinHttpReceiveResponse(req, nullptr)) {
             DWORD status = 0, sz = sizeof(status);
             WinHttpQueryHeaders(
@@ -600,6 +705,7 @@ struct Segment {
     double duration = 0.0;
     std::atomic<int> state{0};     // 0 待取 1 下载中 2 就绪 3 失败
     int tries = 0;
+    std::atomic<DWORD> dead_reset_tick{0};  // 上次因 state=3 耗尽触发刷新重试的时刻（防死循环）
     std::atomic<int> heal_count{0}; // 缓存逐出自愈次数：防止「下载成功→被逐出」无限循环
     std::uint64_t size = 0;        // 探测出的原始分片大小（0 未知）
     // 该分片生效的 EXT-X-KEY 快照（解析时记录，支持直播刷新时的 key 轮换）
@@ -611,17 +717,39 @@ struct Segment {
 // 明文分片缓存（进程内，跨会话共用 index 命名空间，VPOpen 时清空）。
 std::mutex g_cache_mtx;
 std::map<int, std::shared_ptr<std::vector<std::uint8_t>>> g_cache;
+std::uint64_t g_cache_bytes = 0;   // 仅在 g_cache_mtx 内读写
 // ★ 持续缓冲水位（2026-11-27 用户需求「播放时一直缓冲、缓冲更多，网络卡顿
 //   也能正常播」）。旧实现两个缺陷：
 //   ① 下载线程按 index 从小到大下载、缓存满逐出最早片 → 下载快于播放时，
 //      缓存里全是「很远的未来分片」，播放前沿附近的片反被逐出，
 //      AheadReadySeconds 断流=0（下载越快缓冲显示越少，悖论）。
 //   ② 固定 384 片（≈38min）对长片偏小。
-//   现在：下载窗口领先播放前沿 kPrefetchWindow 片（≈60min），缓存逐出
-//   **优先删播放前沿之前的片**（已播过），保证前沿之后始终有满水位缓冲。
-constexpr int kPrefetchWindow = 600;             // 领先播放前沿 ≈60 分钟
-constexpr size_t kCacheSoftMax = 768;            // 软上限：优先回收前沿之前的已播片
-constexpr size_t kCacheHardMax = 1536;           // 硬上限：只有到极限才裁剪远未来片
+//   现在：下载窗口领先播放前沿 kPrefetchWindow 片，缓存逐出**优先删播放
+//   前沿之前的片**（已播过），保证前沿之后始终有满水位缓冲。
+// ★ 2026-12-10 修正：预取窗口必须与 CachePut 的保护窗口一致。真机片长约
+//   3s，旧值 600 片（1800s）远大于保护窗口 300 片（900s）：多下载的片会被
+//   逐出，而 MF 仍按 served 预读去请求它们 → 后台反复自愈重下 → 即使
+//   ahead_sec=600 也会在分片边界微卡。300 片按当前 ≈0.8MB/片约 240MB，
+//   正好落在 240MB 软预算内，既不撞硬上限裁剪，也能提供 ≈900s 缓冲。
+constexpr int kPrefetchWindow = 300;             // 领先播放前沿 ≈900s（3s 片）
+constexpr size_t kCacheSoftMax = 768;            // 片数软上限：优先回收前沿之前的已播片
+constexpr size_t kCacheHardMax = 1536;           // 片数硬上限：只有到极限才裁剪远未来片
+// ★ 2026-12-08：片数上限在 32 位进程里并不可靠。实测一个 6.4s TS 分片常
+//   2~4MB，600 片预取窗口就是 1.2~2.4GB，足以把 TTPlayer.exe（x86）的地址
+//   空间吃光：hls_fail.log 从 2026-12-07 16:31 起持续刷 EXC download: bad
+//   allocation，代理再也送不出下一片 → MF 收到 chunked 结束 → 宿主记
+//   PLAYBACK end（pos=1575.6 / dur=5573）并重建；重建又触发大量连接，
+//   AcceptLoop 创建 std::thread 失败抛 std::system_error（未捕获）→ 闪退。
+//   缓存改为**字节预算**为准：240MB 软 / 384MB 硬，按 3Mbps 仍约 10~17 分钟
+//   连续缓冲，远大于用户最初要求的 15s，也不会再撞 2GB 天花板。
+constexpr std::uint64_t kCacheBytesSoft =
+    240ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kCacheBytesHard =
+    384ULL * 1024ULL * 1024ULL;
+// ★ 2026-12-10：下载锚点不能是 served（MF 预读前沿）。真机 pos=2063→2168
+//   期间 served 恒 2167.5，预取跟着停住 → 前方就绪 109s→0 → 卡顿换源。
+//   改为宿主上报的真实播放位置为锚点，并对 served 前方保留保底窗口。
+constexpr int kBudgetLookahead = 48;   // 缓存硬上限时仍保留≈300s 前方水位
 // ★ 流畅优先（2026-12-02）：缓存可以临时超限，但绝不能在播放前沿之后凿洞。
 //   旧实现每下载一片就删一片「最大 index」，当本片恰好是最大时改删前一片——
 //   那可能正是 MF 马上要读的片，导致 AheadReadySeconds 连续段在洞处断开，
@@ -629,6 +757,11 @@ constexpr size_t kCacheHardMax = 1536;           // 硬上限：只有到极限�
 //   宿主数据闸门冻结 → 重建 → 回退。宁可多占一点内存，也要保持前沿连续。
 // 进程内最小播放前沿（多会话共享缓存时取最小，避免误删别的会话要用的片）。
 std::atomic<int> g_play_frontier{-1};
+// ★ 2026-12-09：真实播放位置对应的分片序号（宿主 250ms 上报）。
+//   g_play_frontier 是「网络服务前沿」，会被 MF 预读推到片尾，不能当逐出
+//   保护线；本变量由 host 上报的显示位置换算得到，只删它之前的片才安全。
+//   -1 = 宿主未上报（旧宿主/旧 DLL），回退到 g_play_frontier 语义。
+std::atomic<int> g_play_protect_index{-1};
 // 缓存代次：换源时旧会话可能还在后台下载。VPOpen 会递增代次，旧会话的
 // CachePut/CacheGet 全部丢弃，避免它的迟到分片污染新会话缓存。
 std::atomic<std::uint64_t> g_cache_epoch{0};
@@ -636,43 +769,120 @@ std::atomic<std::uint64_t> g_cache_epoch{0};
 void CacheReset() {
     std::lock_guard<std::mutex> lk(g_cache_mtx);
     g_cache.clear();
+    g_cache_bytes = 0;
     g_play_frontier.store(-1);
+    g_play_protect_index.store(-1);
     g_cache_epoch.fetch_add(1);
+}
+
+// 当前缓存字节数（供下载线程判断是否需要暂停预取，避免继续分配内存）。
+std::uint64_t CacheBytes() {
+    std::lock_guard<std::mutex> lk(g_cache_mtx);
+    return g_cache_bytes;
+}
+
+// 删除一个缓存项并同步字节计数。调用方必须已持有 g_cache_mtx。
+void CacheErase(std::map<int, std::shared_ptr<std::vector<std::uint8_t>>>::iterator it) {
+    if (it == g_cache.end()) return;
+    if (it->second) {
+        const std::uint64_t n = it->second->size();
+        g_cache_bytes = n > g_cache_bytes ? 0 : g_cache_bytes - n;
+    }
+    g_cache.erase(it);
 }
 
 void CachePut(int index, std::shared_ptr<std::vector<std::uint8_t>> data,
               std::uint64_t epoch) {
     std::lock_guard<std::mutex> lk(g_cache_mtx);
     if (epoch != g_cache_epoch.load()) return;   // 旧会话的迟到写入，丢弃
+    if (!data || data->empty()) return;
+    auto old = g_cache.find(index);
+    if (old != g_cache.end()) CacheErase(old);
+    const std::uint64_t incoming = data->size();
     g_cache[index] = std::move(data);
-    if (g_cache.size() <= kCacheSoftMax) return;
+    g_cache_bytes += incoming;
+    if (g_cache.size() <= kCacheSoftMax &&
+        g_cache_bytes <= kCacheBytesSoft) return;
+    if (g_cache.size() > kCacheHardMax ||
+        g_cache_bytes > kCacheBytesHard) {
+        ErrLog("CACHE hard-limit index=%d bytes=%llu count=%zu\n", index,
+               static_cast<unsigned long long>(g_cache_bytes), g_cache.size());
+    }
 
     // ① 优先回收「播放前沿之前」的已播片：这部分 MF 不会再读，删了最安全。
     //    ★ 必须同步把 g_play_frontier 抬到当前前沿：旧实现只在跳转时写前沿，
     //      正常播放时它永远停在首次跳转点（min 只会变小），于是随着播放推进
     //      已播片 index 反而 >= 卡住的前沿，① 一片都删不到，缓存一路涨到硬
     //      上限 → 触发 ② 裁远未来片 → 前沿断洞。这里在写入时顺带推进前沿。
-    const int frontier = g_play_frontier.load();
-    if (frontier >= 0) {
+    // ★ 2026-12-09 卡住根因：逐出保护线必须用「真实播放位置」而不是
+    //   「网络服务前沿」。真机 pos=3834 但 served=5660（片尾），旧实现
+    //   把 frontier 推到片尾 → 把正在播的片全删 → 自愈死循环 → 断流卡住。
+    //   宿主上报了显示位置就用它；未上报（旧宿主）回退到原 served 语义。
+    const int reported = g_play_protect_index.load();
+    // 回看余量：seek 后 MF 常回退到更早的关键帧（真机 12s），这几片必须
+    // 保留，否则 MF 一请求就 cache miss → 自愈重下 → 又被逐出 → 死循环。
+    constexpr int kPlayLookback = 3;   // ≈18s
+    // ★ 2026-12-10 修正（重要）：「① 回收已播片」与「② 硬上限裁剪远未来」
+    //   是两条不同的线，绝不能共用。若把 g_play_frontier（MF 激进预读前沿，
+    //   真机可到 5480s）当 ① 的删除线，就会把当前播放位置附近的片全删掉，
+    //   现场表现是 ahead_sec 恒 0、只剩 1 片缓存、反复自愈（用户问
+    //   「是否只缓存了一个段落」）。① 必须用真实播放位置 play_index-3。
+    const int play_front = reported >= 0 ? std::max(0, reported - kPlayLookback)
+                                         : g_play_frontier.load();
+    // ② 的裁剪停止线要覆盖「网络服务前沿」：MF 已经请求过的分片不能删，
+    //   否则 state=2 但 CacheGet miss → 自愈重下 → 再被裁剪 → heal 4/5/6
+    //   放弃 → 断流（真机 15:12 index=607~721 自愈刷屏）。
+    //   但 MF 会以 10 倍速把 served 推到片尾，无上限保护会撞 2GB 地址空间；
+    //   因此只保护播放前方 kProtectAhead 片（≈600s / ≈240MB），
+    //   更远的预读片允许裁剪，播放前沿附近始终保满。
+    // 与预取窗口一致：下载多少就保护多少，避免"下载了但保护不到 → 裁剪 →
+    // MF 请求时缓存 miss → 自愈重下 → 微卡顿"。
+    constexpr int kProtectAhead = kPrefetchWindow;
+    const int served_front = g_play_frontier.load();
+    const int protect_front =
+        reported >= 0
+            ? std::max(play_front,
+                       std::min(served_front, reported + kProtectAhead))
+            : std::max(play_front, served_front);
+    const auto at_soft = [&]() {
+        return g_cache.size() <= kCacheSoftMax &&
+               g_cache_bytes <= kCacheBytesSoft;
+    };
+    // ① 真实播放前沿之前的已播片：最安全，优先回收到软上限。
+    if (play_front >= 0) {
         for (auto it = g_cache.begin(); it != g_cache.end();) {
-            if (it->first >= frontier) break;   // 到前沿就停：后面的片一个都不能删
-            it = g_cache.erase(it);
-            if (g_cache.size() <= kCacheSoftMax) return;
+            if (it->first >= play_front) break;   // 到播放前沿就停
+            CacheErase(it++);
+            if (at_soft()) return;
         }
     }
+    if (at_soft()) return;
 
-    // ② 已播片不够删但仍只是软超限：什么都不做，保持前沿连续（流畅优先）。
-    //    持续预取最终会触到硬上限，那时才从「最远未来」（最大 index）批量
-    //    删到软上限：
-    //    - 一次删一批（不是每写一片删一片），避免缓冲水位锯齿；
-    //    - 最大 index 一定是预取尾巴，删它不影响前沿连续段；
-    //    - 不保护刚写入的本片：若它恰是最大 index，删掉下次重下即可——
-    //      保护它反而会在次大处留洞，播放推进到那里又要自愈。
-    if (g_cache.size() <= kCacheHardMax) return;
-    while (g_cache.size() > kCacheSoftMax) {
+    // ② 硬上限裁剪（字节红线绝不虚设）：
+    //    旧实现从最大 index 删，遇到「最大 index 也 <= protect_front」就立刻 break，
+    //    结果 300 片全部在保护区里，硬上限 384MB 一次都删不动，实测涨到 918MB（32位 OOM）。
+    //    现在：先裁 protect_front 之外的最远未来；若仍超硬上限，扩大裁剪到 play_front
+    //    （真实播放位置）之后的所有分片，只保「正在播/刚播过的片」（<= play_front）不动。
+    if (g_cache.size() <= kCacheHardMax &&
+        g_cache_bytes <= kCacheBytesHard) return;
+    while (!at_soft()) {
         auto it = g_cache.end();
+        if (it == g_cache.begin()) break;
         --it;
-        g_cache.erase(it);
+        if (protect_front >= 0 && it->first <= protect_front + 1) break;
+        CacheErase(it);
+    }
+    if (g_cache.size() > kCacheHardMax || g_cache_bytes > kCacheBytesHard) {
+        while ((g_cache.size() > kCacheHardMax || g_cache_bytes > kCacheBytesHard) &&
+               !g_cache.empty()) {
+            auto it = g_cache.end();
+            --it;
+            // 绝不删当前播放位置 play_front 及之前已播的片（保护真实画面前沿）
+            if (play_front >= 0 && it->first <= play_front) break;
+            CacheErase(it);
+        }
+        ErrLog("CACHE hard-trim enforced bytes=%llu count=%zu play_front=%d\n",
+               static_cast<unsigned long long>(g_cache_bytes), g_cache.size(), play_front);
     }
 }
 
@@ -688,6 +898,7 @@ struct HlsState : std::enable_shared_from_this<HlsState> {
     std::wstring origin;               // 原始 URL（master 或媒体列表）
     std::wstring media_url;            // 真实媒体列表地址
     std::wstring user_agent, referer;
+    std::map<std::wstring, std::wstring> extra_headers;  // Origin/Cookie/自定义头（来自 options JSON）
     int timeout_ms = 8000;
 
     std::mutex mtx;
@@ -711,7 +922,17 @@ struct HlsState : std::enable_shared_from_this<HlsState> {
 
     std::atomic<bool> stop{false};
     std::uint64_t epoch = 0;                 // 会话所属缓存代次（VPOpen 赋值）
-    std::atomic<int> served_index{-1};       // 播放前沿（最近被请求的分片）
+    std::atomic<int> served_index{-1};       // 网络服务前沿（最近被请求的分片）
+    std::atomic<int> want_index{-1};         // ServeChunked/WaitSegReady 当前正在等的分片（最高优先级下载）
+    std::atomic<DWORD> last_url_refresh{0};  // 点播签名 URL 刷新节流
+    // ★ 2026-12-09：MF 会以远超播放速度预读本地代理流（真机 pos=3834 但
+    //   served 一路冲到 5660=片尾）。旧代码把 served 当「播放前沿」，于是
+    //   缓存逐出删掉正在播的片、AheadReadySeconds 从片尾往后数=0 → 自愈
+    //   死循环 + 数据闸门冻结 → 断流/重建/换源。这里单独记录宿主上报的
+    //   真实显示位置（秒），供逐出与缓冲统计使用；-1 = 宿主尚未上报，
+    //   回退到 served 语义（兼容旧宿主）。
+    std::atomic<double> play_pos_sec{-1.0};
+    std::atomic<int> play_index{-1};          // 由 play_pos_sec 换算的分片序号
     // 宿主 /s/<秒>/<tick>/stream.ts 的 tick：每次跳转都不同。
     // MF 重连会复用同一个 URL（tick 不变），宿主主动 seek 会换 tick。
     // 据此区分「重连（前沿只能前进）」与「跳转（前沿必须重置到新起点）」。
@@ -731,12 +952,15 @@ struct HlsState : std::enable_shared_from_this<HlsState> {
 
     // 按全局序号（而非向量位置）查找：MEDIA-SEQUENCE≠0 时位置与序号错位，
     // 缓存键与 served_index 都用全局序号，这里必须对齐。
-    std::shared_ptr<Segment> FindSeg(int index) {
-        std::lock_guard<std::mutex> lk(mtx);
+    std::shared_ptr<Segment> FindSegUnlocked(int index) {
         if (index < 0) return nullptr;
         for (auto& s : segs)
             if (s && s->index == index) return s;
         return nullptr;
+    }
+    std::shared_ptr<Segment> FindSeg(int index) {
+        std::lock_guard<std::mutex> lk(mtx);
+        return FindSegUnlocked(index);
     }
 
     void Fail(const wchar_t* msg) {
@@ -751,11 +975,15 @@ struct HlsState : std::enable_shared_from_this<HlsState> {
     }
 };
 
+// 刷新点播播放列表中的分片 URL（更新过期预签名链接并复位失败段状态）。实现见 FetchPlaylist 之后。
+bool RefreshVodPlaylistUrls(const std::shared_ptr<HlsState>& st, bool force);
+
 // 等待分片就绪（会驱动 served_index 提示下载优先级）。返回明文数据。
 std::shared_ptr<std::vector<std::uint8_t>> WaitSegReady(
     const std::shared_ptr<HlsState>& st, int index, int timeout_ms) {
     const int served = std::max(st->served_index.load(), index);
     st->served_index.store(served);
+    st->want_index.store(index);
     // 同步全局播放前沿（缓存逐出据此保留前沿之后的预取片）。
     // ★ 2026-12-02 修正：旧代码用 min，前沿永远停在首次跳转点，播放前进时
     //   卡在旧值 → 已播片（index 已 >= 该值）删不掉 → 缓存撑爆 → 被迫裁前沿
@@ -779,11 +1007,27 @@ std::shared_ptr<std::vector<std::uint8_t>> WaitSegReady(
             return nullptr;
         }
         if (seg->state.load() == 3 && seg->tries >= 3) {
-            // 分片重试耗尽成永久空洞：这是「代理等不到数据」的一种，
-            // 上层表现为 MF 饿死/卡住。必须留下证据（哪个分片、几次失败）。
-            ErrLog("SEG_WAIT 分片失败耗尽 index=%d tries=%d url=%s\n", index,
-                   seg->tries, seg->url.substr(0, 200).c_str());
-            return nullptr;
+            // 预签名 URL 过期 / 短暂限流导致的 3 次耗尽不能直接判死刑：触发一次
+            // m3u8 重新拉取换新签名 URL、复位 tries 后继续等到超时预算。
+            // 每个分片 30s 内最多触发一次复位，避免真死链无限重试。
+            const DWORD now = GetTickCount();
+            const DWORD last = seg->dead_reset_tick.load();
+            if (now - last > 30000 || last == 0) {
+                seg->dead_reset_tick.store(now);
+                ErrLog("SEG_WAIT 死片自愈刷新签名 URL index=%d tries=%d\n", index, seg->tries);
+                RefreshVodPlaylistUrls(st, true);
+                // 刷新后若仍是 state=3（URL 没变且源真死了），最多再给一轮重试
+                std::lock_guard<std::mutex> lk2(st->mtx);
+                auto curseg = st->FindSegUnlocked(index);
+                if (curseg && curseg->state.load() == 3 && curseg->tries >= 3) {
+                    curseg->tries = 0;
+                    curseg->state.store(0);
+                }
+            } else {
+                ErrLog("SEG_WAIT 分片失败耗尽 index=%d tries=%d url=%s\n", index,
+                       seg->tries, seg->url.substr(0, 200).c_str());
+                return nullptr;
+            }
         }
         // 自愈：state=2（已下载）但缓存里没有 = 数据已被逐出（或跨会话
         // CacheReset 清掉）。把状态打回「待下载」让 DownloadLoop 重取。
@@ -819,10 +1063,11 @@ std::shared_ptr<std::vector<std::uint8_t>> WaitSegReady(
 // ───────────────────────── 播放列表抓取与解析 ─────────────────────────
 
 bool FetchPlaylist(const std::wstring& url, const HlsState* st,
-                   std::string* out) {
+                   std::string* out, std::wstring* final_url = nullptr) {
     HttpResult r;
     const bool got = HttpGet(url, st->user_agent, st->referer,
-                             st->timeout_ms, &r);
+                             st->timeout_ms, &r, false, &st->extra_headers);
+    if (final_url) *final_url = got && !r.final_url.empty() ? r.final_url : url;
     // 解析失败的源必须能复盘：记下确实是哪一跳、什么状态码/字节数。
     if (!got || r.body.empty()) {
         ErrLog("PLAYLIST 抓取失败 url=%s got=%d status=%u bytes=%zu\n",
@@ -857,10 +1102,22 @@ bool EnsureKey(const std::shared_ptr<HlsState>& st,
     }
     HttpResult r;
     if (!HttpGet(AsciiToWide(key_uri), st->user_agent, st->referer,
-                 st->timeout_ms, &r)) {
-        ErrLog("KEY 获取失败 url=%s status=%u\n", key_uri.c_str(),
-            static_cast<unsigned>(r.status));
-        return false;
+                 st->timeout_ms, &r, false, &st->extra_headers)) {
+        // ★ 2026-12-20「一直缓冲不播放」：JPJ 这类源的 EXT-X-KEY 地址带
+        //   ip=<客户端IP> 绑定；系统代理出口 IP 不一致时服务器会直接断连
+        //   （status=0），而 m3u8/分片不走代理或 IP 不敏感仍能成功。
+        //   先按原参数试一次，失败后改直连（NO_PROXY）+ 不带 Referer 重试。
+        HttpResult direct;
+        if (HttpGet(AsciiToWide(key_uri), st->user_agent, L"",
+                    st->timeout_ms, &direct, /*no_proxy=*/true) &&
+            direct.ok) {
+            r = std::move(direct);
+        } else {
+            ErrLog("KEY 获取失败 url=%s status=%u direct_status=%u\n",
+                   key_uri.c_str(), static_cast<unsigned>(r.status),
+                   static_cast<unsigned>(direct.status));
+            return false;
+        }
     }
     auto is_ws = [](std::uint8_t c) {
         return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
@@ -1042,6 +1299,80 @@ bool ParseMediaPlaylist(const std::string& text, const std::string& base_url,
 
 // ───────────────────────── 下载 / 调度 / 探测线程 ─────────────────────────
 
+// 重新拉取播放列表，把新分片 URL（如 S3 X-Amz 预签名 URL）写回现有 Segment，
+// 并复位 state=3 的失败段让 8 个下载线程重试。播放位置/缓存/state=2 就绪片完全不动。
+bool RefreshVodPlaylistUrls(const std::shared_ptr<HlsState>& st, bool force) {
+    if (!st || st->stop.load() || st->live.load()) return false;
+    const DWORD now = GetTickCount();
+    const DWORD min_gap = force ? 4000u : 90000u;
+    for (;;) {
+        DWORD prev = st->last_url_refresh.load();
+        if (prev != 0 && now - prev < min_gap) return false;
+        if (st->last_url_refresh.compare_exchange_weak(prev, now)) break;
+    }
+    std::wstring media_u = st->media_url.empty() ? st->origin : st->media_url;
+    std::string text;
+    std::wstring final_u;
+    if (!FetchPlaylist(media_u, st.get(), &text, &final_u)) {
+        if (media_u != st->origin && FetchPlaylist(st->origin, st.get(), &text, &final_u)) {
+            media_u = st->origin;
+        } else {
+            ErrLog("PLAYLIST 点播刷新签名失败\n");
+            return false;
+        }
+    }
+    if (text.find("#EXT-X-STREAM-INF") != std::string::npos) {
+        // origin 是 master 列表：取第一个子列表（分片签名更新在子列表里）
+        std::string child;
+        bool take = false;
+        std::istringstream ss(text);
+        std::string ln;
+        while (std::getline(ss, ln)) {
+            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+            if (ln.empty()) continue;
+            if (take) { child = ln; break; }
+            if (ln.rfind("#EXT-X-STREAM-INF", 0) == 0) take = true;
+        }
+        if (child.empty()) return false;
+        const std::wstring sub = AsciiToWide(JoinUrl(final_u.empty() ? WideToAscii(media_u) : WideToAscii(final_u), child));
+        if (!FetchPlaylist(sub, st.get(), &text, &final_u)) return false;
+        media_u = sub;
+    }
+    std::vector<SegItem> items;
+    std::uint64_t seq = 0;
+    bool live = false;
+    MapInfo map;
+    if (!ParseMediaPlaylist(text, WideToAscii(final_u), &seq, &live, &map, &items) || live)
+        return false;
+    int updated = 0, revived = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->mtx);
+        std::map<int, const SegItem*> by_index;
+        for (const auto& it : items) by_index[it.index] = &it;
+        for (auto& s : st->segs) {
+            if (!s) continue;
+            auto it = by_index.find(s->index);
+            if (it == by_index.end()) continue;
+            const SegItem* ni = it->second;
+            if (!ni->url.empty() && s->url != ni->url) {
+                s->url = ni->url;
+                s->key_uri = ni->key_uri;
+                s->iv = ni->iv;
+                s->iv_explicit = ni->iv_explicit;
+                ++updated;
+            }
+            if (s->state.load() == 3) {
+                s->tries = 0;
+                s->state.store(0);
+                ++revived;
+            }
+        }
+        st->cv.notify_all();
+    }
+    DBG("PLAYLIST 点播URL刷新 updated=%d revived=%d\n", updated, revived);
+    return updated > 0 || revived > 0;
+}
+
 // 下载一片（一次循环体）。异常统一由 DownloadLoop 捕获——协议插件运行在
 // 播放器进程内，任何未捕获的 C++ 异常都会 std::terminate → abort →
 // __fastfail，整个播放器闪退（真机 2026-12-07 15:29：ucrtbase 0xc0000409，
@@ -1049,28 +1380,71 @@ bool ParseMediaPlaylist(const std::string& text, const std::string& base_url,
 // 时 std::bad_alloc / 字符串 length_error 逃出线程边界）。
 void DownloadStep(const std::shared_ptr<HlsState>& st) {
         std::shared_ptr<Segment> seg;
+        int served = -1;
+        int play = -1;
         {
             std::lock_guard<std::mutex> lk(st->mtx);
-            const int served = st->served_index.load();
-            // 持续缓冲：只预取播放前沿之后 kPrefetchWindow 片（≈60min）。
-            // 窗口外的未来分片先不下，等播放推进再补——避免下载线程把整部
-            // 片子全拉下来、缓存 churn 反而冲掉前沿附近的片（缓冲断流根因）。
-            const int horizon = served >= 0 ? served + kPrefetchWindow
+            served = st->served_index.load();
+            play = st->play_index.load();
+            // ★ 2026-12-10 缓存耗尽根因：旧实现以 served（MF 预读前沿）为
+            //   下载锚点。真机 pos=2063→2168 期间 served 恒 2167.5，下载
+            //   停在原地，前方就绪 109s→0 → 卡顿 → 换源。锚点改为宿主
+            //   上报的真实播放位置，保证「边播边持续向后预加载」。
+            const int anchor = play >= 0 ? play : served;
+            // ★ 2026-12-10 17:22 卡顿根因：旧写 horizon = max(anchor+300,
+            //   served+16)。served 是 MF 预读前沿，下载又跟着 served+16 走，
+            //   形成「MF 多读 → 下载更多 → MF 再多读」的正反馈，真机 served
+            //   被推到 6537s（index≈2057），远超播放位置 4760s（index≈1125）。
+            //   随后硬上限裁剪 play+300 之后的片，MF 再请求就自愈重下，
+            //   即使 ahead_sec=600 也会小卡。这里严格封顶：只补到
+            //   max(播放前方 300 片, 已有 served)，不再跟着 served 往前跑。
+            // ★ 2026-12-11 卡顿根因（第二次）：不能写 max(anchor+300, served+1)。
+            //   served 每被 MF 多读一片就 +1，下载器又补 served+1，形成每次
+            //   +1 的「跟随预读」慢速正反馈，几分钟后 served 仍会爬到片尾
+            //   （真机 12-11 12:00 served=5641/5642，ahead 只剩 380s）。
+            //   严格封顶在播放前方 kPrefetchWindow 片，绝不跟着 served 外扩。
+            const int horizon = anchor >= 0 ? anchor + kPrefetchWindow
                                             : kPrefetchWindow;
-            std::shared_ptr<Segment> fallback;
-            std::shared_ptr<Segment> older;   // 前沿之前的补全（seek/回看）
-            for (auto& s : st->segs) {
-                const int state = s->state.load();
-                if (state != 0 && !(state == 3 && s->tries < 3)) continue;
-                // 优先前沿之后、窗口之内的片（持续缓冲水位）
-                if (s->index >= served && s->index < horizon) { seg = s; break; }
-                // 前沿之前的片次要补（回看/seek），排在未来片之后
-                if (s->index < served && !older) older = s;
-                if (!fallback) fallback = s;
+            std::shared_ptr<Segment> older;   // 播放位置附近之前的补全（seek/回看）
+            // ① 最高优先级：ServeChunked 正在 WaitSegReady 等待的分片。
+            //    修复旧版「只看 play_index+300 窗口，MF 请求的片在窗口外就永远不下」
+            //    导致 SEG_WAIT 30s 超时 state=0 tries=0 → 假 EOF 的根因。
+            const int want = st->want_index.load();
+            if (want >= 0) {
+                for (auto& s : st->segs) {
+                    if (!s || s->index != want) continue;
+                    const int state = s->state.load();
+                    if (state == 0 || (state == 3 && s->tries < 3)) { seg = s; break; }
+                    break;
+                }
             }
-            if (!seg) seg = older ? older : fallback;
+            // ② 真实播放位置附近的预取窗口
+            if (!seg) {
+                for (auto& s : st->segs) {
+                    const int state = s->state.load();
+                    if (state != 0 && !(state == 3 && s->tries < 3)) continue;
+                    if (anchor >= 0 && s->index >= anchor &&
+                        s->index < horizon) { seg = s; break; }
+                    // 只回看播放位置之前 60 片以内的（不再从第 0 片把整部片补一遍）
+                    if (anchor >= 0 && s->index < anchor &&
+                        s->index >= anchor - 60 && !older) older = s;
+                }
+            }
+            if (!seg) seg = older;
         }
         if (!seg) {
+            std::unique_lock<std::mutex> lk(st->mtx);
+            st->cv.wait_for(lk, std::chrono::milliseconds(200));
+            return;
+        }
+        // 字节预算满时暂停「远未来」预取（32 位进程 OOM 防线），但播放
+        // 前方 kBudgetLookahead 片与已服务过的片（自愈重下）必须继续补，
+        // 否则就会出现「缓存用完后卡顿」。
+        const std::uint64_t cached = CacheBytes();
+        const int budget_anchor = play >= 0 ? play : served;
+        if (cached >= kCacheBytesHard && budget_anchor >= 0 &&
+            seg->index > budget_anchor + kBudgetLookahead &&
+            seg->index > served) {
             std::unique_lock<std::mutex> lk(st->mtx);
             st->cv.wait_for(lk, std::chrono::milliseconds(200));
             return;
@@ -1081,31 +1455,43 @@ void DownloadStep(const std::shared_ptr<HlsState>& st) {
 
         std::vector<std::uint8_t> data;
         bool ok = false;
+        DWORD last_status = 0;
+        std::string cur_url;
         for (int attempt = 0; attempt < 2 && !st->stop.load(); ++attempt) {
+            { std::lock_guard<std::mutex> lk(st->mtx); cur_url = seg->url; }
             HttpResult r;
-            if (HttpGet(AsciiToWide(seg->url), st->user_agent, st->referer,
-                        st->timeout_ms, &r) &&
+            if (HttpGet(AsciiToWide(cur_url), st->user_agent, st->referer,
+                        st->timeout_ms, &r, false, &st->extra_headers) &&
                 !r.body.empty()) {
                 data = std::move(r.body);
                 ok = true;
                 break;
             }
-            Sleep(150);
+            last_status = r.status;
+            // 403/401 常见于预签名 URL 过期或防盗链 token 刷新：立即重拉 m3u8 换新 URL 再试。
+            if ((last_status == 403 || last_status == 401) && attempt == 0) {
+                RefreshVodPlaylistUrls(st, true);
+                Sleep(100);
+            } else {
+                Sleep(150);
+            }
         }
+        std::string key_uri_snap;
+        { std::lock_guard<std::mutex> lk(st->mtx); key_uri_snap = seg->key_uri; }
         DBG("DL pre seg=%d httpgot=%d bodysize=%zu key=%s url=%s\n",
             seg->index, (int)ok, data.size(),
-            seg->key_uri.empty() ? "-" : seg->key_uri.c_str(),
-            seg->url.c_str());
-        if (ok && !seg->key_uri.empty()) {
+            key_uri_snap.empty() ? "-" : key_uri_snap.c_str(),
+            cur_url.c_str());
+        if (ok && !key_uri_snap.empty()) {
             // AES-128：按分片解析时的 key/IV 快照解密（支持直播 key 轮换；
             // 显式 IV 优先，否则 = 该片媒体序列号 16 字节大端）
-            if (!EnsureKey(st, seg->key_uri)) {
+            if (!EnsureKey(st, key_uri_snap)) {
                 ok = false;
             } else {
                 std::vector<std::uint8_t> key;
                 {
                     std::lock_guard<std::mutex> lk(st->mtx);
-                    auto it = st->keys.find(seg->key_uri);
+                    auto it = st->keys.find(key_uri_snap);
                     if (it != st->keys.end()) key = it->second;
                 }
                 if (key.size() != 16) {
@@ -1130,6 +1516,9 @@ void DownloadStep(const std::shared_ptr<HlsState>& st) {
                      std::make_shared<std::vector<std::uint8_t>>(std::move(data)),
                      st->epoch);
             seg->state.store(2);
+            // 自愈成功即清零累计次数：长片播放中偶发逐出后，不能让
+            // heal_count 一路加到 4/5 导致后续真正的回放请求被「自愈放弃」。
+            seg->heal_count.store(0);
             {  // 维护点播总大小（去填充后；fMP4 的 init 段计入首片之前）
                 std::lock_guard<std::mutex> lk(st->mtx);
                 std::uint64_t t = st->init_size;
@@ -1163,6 +1552,19 @@ void ScheduleLoop(std::shared_ptr<HlsState> st) {
     DWORD last_refresh = 0;
     while (!st->stop.load()) {
         try {
+        if (!st->live.load() && st->list_ready.load() &&
+            GetTickCount() - last_refresh > 90000) {
+            // 点播带签名参数（X-Amz / Expires）的源，定期换新 URL，防长播放/跨天续播签名过期。
+            bool has_signed = false;
+            { std::lock_guard<std::mutex> lk(st->mtx);
+              if (!st->segs.empty() && st->segs.front()) {
+                  std::string u = st->segs.front()->url;
+                  for (auto& ch : u) ch = tolower(static_cast<unsigned char>(ch));
+                  has_signed = u.find("x-amz-") != std::string::npos || u.find("expires=") != std::string::npos;
+              } }
+            if (has_signed) RefreshVodPlaylistUrls(st, true);
+            last_refresh = GetTickCount();
+        }
         if (st->live && st->list_ready.load() &&
             GetTickCount() - last_refresh > 6000) {
             last_refresh = GetTickCount();
@@ -1277,50 +1679,84 @@ void ProbeSizes(std::shared_ptr<HlsState> st) {
 // 初始化线程：master → 媒体列表 → key → 启动下载/调度/探测
 void SetupThread(std::shared_ptr<HlsState> st) {
     try {
-    std::string text;
-    std::wstring cur = st->origin;
-    bool ok = false;
-    for (int hop = 0; hop < 2; ++hop) {
-        if (!FetchPlaylist(cur, st.get(), &text)) break;
-        if (text.find("#EXT-X-STREAM-INF") == std::string::npos) {
-            st->media_url = cur;
-            ok = true;
-            break;
-        }
-        // master：取第一个子列表
-        std::string child;
-        bool take_next = false;
-        std::istringstream ss(text);
-        std::string ln;
-        while (std::getline(ss, ln)) {
-            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n'))
-                ln.pop_back();
-            if (ln.empty()) continue;
-            if (take_next) { child = ln; break; }
-            if (ln.rfind("#EXT-X-STREAM-INF", 0) == 0) take_next = true;
-        }
-        if (child.empty()) break;
-        cur = AsciiToWide(JoinUrl(WideToAscii(cur), child));
-    }
-    if (!ok || st->stop.load()) {
-        st->Fail(L"拉取 m3u8 播放列表失败（网络或地址无效）");
-        return;
-    }
-    if (text.find("#EXT-X-STREAM-INF") != std::string::npos) {
-        // 两层后仍是 master（罕见）→ 当作失败
-        st->Fail(L"m3u8 主列表没有子列表");
-        return;
-    }
-
+    // 解析 master：收集全部变体（URL + BANDWIDTH），按「≤3Mbps 中最高 →
+    // 更高码率升序」排序后逐个尝试；某个子流抓取/解析失败自动回退下一个。
+    // 旧实现只取第一个子列表，子流 403/空列表就直接判死。
+    struct Variant { std::wstring url; long long bw = -1; };
+    std::vector<Variant> queue;
+    queue.push_back({st->origin, -1});
     std::vector<SegItem> items;
     std::uint64_t seq = 0;
     bool live = false;
     MapInfo map;
-    if (!ParseMediaPlaylist(text, WideToAscii(st->media_url), &seq, &live,
-                            &map, &items)) {
-        st->Fail(L"m3u8 里没有可用的分段");
+    std::wstring media_url;
+    bool parsed = false;
+    std::string last_err;
+    for (int hops = 0; !queue.empty() && !parsed && hops < 8; ++hops) {
+        if (st->stop.load()) break;
+        const Variant v = queue.front();
+        queue.erase(queue.begin());
+        std::string t;
+        std::wstring fu;
+        if (!FetchPlaylist(v.url, st.get(), &t, &fu)) {
+            last_err = "拉取 m3u8 失败";
+            continue;
+        }
+        if (t.find("#EXT-X-STREAM-INF") != std::string::npos) {
+            std::vector<Variant> vars;
+            std::istringstream ss(t);
+            std::string ln;
+            long long bw = -1;
+            const std::string base = WideToAscii(fu.empty() ? v.url : fu);
+            while (std::getline(ss, ln)) {
+                while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n'))
+                    ln.pop_back();
+                if (ln.empty()) continue;
+                if (ln.rfind("#EXT-X-STREAM-INF", 0) == 0) {
+                    bw = -1;
+                    const size_t bp = ln.find("BANDWIDTH=");
+                    if (bp != std::string::npos)
+                        bw = _atoi64(ln.c_str() + bp + 10);
+                    continue;
+                }
+                if (ln[0] == '#') continue;
+                const size_t a = ln.find_first_not_of(" \t");
+                const size_t b = ln.find_last_not_of(" \t");
+                if (a == std::string::npos) continue;
+                const std::string child = ln.substr(a, b - a + 1);
+                vars.push_back({AsciiToWide(JoinUrl(base, child)), bw});
+                bw = -1;
+            }
+            if (vars.empty()) { last_err = "主列表无子流"; continue; }
+            std::stable_sort(vars.begin(), vars.end(),
+                             [](const Variant& a, const Variant& b) {
+                                 auto rank = [](long long x) {
+                                     if (x < 0) return 2;
+                                     return x <= 3000000 ? 0 : 1;
+                                 };
+                                 const int ra = rank(a.bw), rb = rank(b.bw);
+                                 if (ra != rb) return ra < rb;
+                                 if (ra == 0) return a.bw > b.bw;
+                                 return a.bw < b.bw;
+                             });
+            queue.insert(queue.begin(), vars.begin(), vars.end());
+            continue;
+        }
+        const std::wstring base = fu.empty() ? v.url : fu;
+        if (!ParseMediaPlaylist(t, WideToAscii(base), &seq, &live, &map,
+                                &items) || items.empty()) {
+            last_err = "m3u8 里没有可用的分段";
+            continue;
+        }
+        media_url = base;
+        parsed = true;
+    }
+    if (!parsed || st->stop.load()) {
+        ErrLog("SETUP 播放列表失败: %s\n", last_err.c_str());
+        st->Fail(L"拉取 m3u8 播放列表失败（网络或地址无效）");
         return;
     }
+    st->media_url = media_url;
     {
         std::lock_guard<std::mutex> lk(st->mtx);
         st->segs.resize(items.size());
@@ -1571,6 +2007,12 @@ bool ServeChunked(std::shared_ptr<HlsState> st, SOCKET c, double start_sec,
                 }
                 acc += s->duration;
             }
+        } else {
+            // 无起点连接（MF 重连/恢复播放）：从当前播放位置（或已服务前沿）
+            // 续传，而不是回到第 0 片从头重播。
+            int resume = st->play_index.load();
+            if (resume < 0) resume = st->served_index.load();
+            if (resume >= 0 && st->FindSegUnlocked(resume)) index = resume;
         }
     }
     // 只在「按起点跳转」的连接上调整 DownloadLoop 的下载前沿。
@@ -1604,6 +2046,17 @@ bool ServeChunked(std::shared_ptr<HlsState> st, SOCKET c, double start_sec,
     }
     DBG("SERVE chunked start=%.2f first_seg=%d\n", start_sec, index);
     while (!st->stop.load()) {
+        // ★ 2026-12-11：代理侧流控。MF 会以远高于播放的速度顺序预读本地
+        //   chunked 流，若无限供应，served 会被推到片尾，随后缓存只能保留
+        //   播放前方一小段 → 分片边界反复等待/自愈 → 有缓冲仍微卡。
+        //   这里只允许读到「真实播放位置 + kPrefetchWindow」片；播放推进
+        //   后自动放行。暂停时连接保持等待（Close 会置 stop 退出）。
+        const int play_idx = st->play_index.load();
+        if (!st->live.load() && play_idx >= 0 &&
+            index > play_idx + kPrefetchWindow) {
+            Sleep(100);
+            continue;
+        }
         auto seg = st->FindSeg(index);
         if (!seg) {
             if (st->live) {   // 等列表刷新出更多分片
@@ -1613,7 +2066,13 @@ bool ServeChunked(std::shared_ptr<HlsState> st, SOCKET c, double start_sec,
             break;   // 点播顺序到头
         }
         auto data = WaitSegReady(st, index, 30000);
-        if (!data || data->empty()) break;
+        if (!data || data->empty()) {
+            // 分片超时/失败：绝不能发 0\r\n\r\n 正常结束块——那会被 MF 当成
+            // 完整文件结尾（假 EOF），表现为播到一半直接结束/进度锁死。
+            // 直接断连，让 MF 识别为网络中断并重连/自愈。
+            ErrLog("SERVE 断流 index=%d（分片未就绪，不发终止块）\n", index);
+            return false;
+        }
         char sz[32];
         std::snprintf(sz, sizeof(sz), "%zx\r\n", data->size());
         if (!SendHead(c, sz) ||
@@ -1731,26 +2190,61 @@ void HandleConn(std::shared_ptr<HlsState> st, SOCKET c) {
     closesocket(c);
 }
 
+// 每连接一个线程，但必须限流：MF 重建/拖动时会连开多条流，无限 detach
+// 会在内存已经紧张时让 std::thread 构造抛 std::system_error（崩溃转储里
+// _Throw_Cpp_error(6)，调用者是 AcceptLoop）。超限时直接拒绝新连接。
+std::atomic<int> g_live_conns{0};
+constexpr int kMaxLiveConns = 12;
+
 void AcceptLoop(std::shared_ptr<HlsState> st) {
     while (!st->stop.load()) {
-        sockaddr_in peer{};
-        int len = sizeof(peer);
-        const SOCKET c = accept(st->listener,
-                                reinterpret_cast<sockaddr*>(&peer), &len);
-        if (c == INVALID_SOCKET) break;   // listener 已关（VPClose）
-        // 每个连接一个线程：异常必须在这里吞掉，否则逃出线程边界 →
-        // std::terminate → 整个播放器闪退（见 DownloadStep 上方说明）。
-        std::thread([st, c]() {
-            try {
-                HandleConn(st, c);
-            } catch (const std::exception& e) {
-                ErrLog("EXC conn: %s\n", e.what());
+        SOCKET c = INVALID_SOCKET;
+        bool counted = false;
+        try {
+            sockaddr_in peer{};
+            int len = sizeof(peer);
+            c = accept(st->listener,
+                       reinterpret_cast<sockaddr*>(&peer), &len);
+            if (c == INVALID_SOCKET) break;   // listener 已关（VPClose）
+            if (g_live_conns.load() >= kMaxLiveConns) {
+                ErrLog("ACCEPT 并发上限 %d，拒绝新连接\n", kMaxLiveConns);
                 closesocket(c);
-            } catch (...) {
-                ErrLog("EXC conn: unknown\n");
-                closesocket(c);
+                c = INVALID_SOCKET;
+                continue;
             }
-        }).detach();
+            g_live_conns.fetch_add(1);
+            counted = true;
+            // 每个连接一个线程：异常必须在这里吞掉，否则逃出线程边界 →
+            // std::terminate → 整个播放器闪退。★ 2026-12-08：连
+            // std::thread 构造本身也放进 try —— 最新转储（TTPlayer.exe.
+            // 18856.dmp）显示崩溃栈是 AcceptLoop → std::_Throw_Cpp_error(6)
+            // → ucrtbase abort，正是内存耗尽时创建连接线程失败。
+            std::thread([st, c]() {
+                struct ConnGuard {
+                    ~ConnGuard() { g_live_conns.fetch_sub(1); }
+                } guard;
+                try {
+                    HandleConn(st, c);
+                } catch (const std::exception& e) {
+                    ErrLog("EXC conn: %s\n", e.what());
+                    closesocket(c);
+                } catch (...) {
+                    ErrLog("EXC conn: unknown\n");
+                    closesocket(c);
+                }
+            }).detach();
+            counted = false;   // 连接计数已交给线程 guard
+        } catch (const std::exception& e) {
+            if (counted) g_live_conns.fetch_sub(1);
+            if (c != INVALID_SOCKET) closesocket(c);
+            ErrLog("EXC accept: %s\n", e.what());
+            Sleep(100);
+        } catch (...) {
+            if (counted) g_live_conns.fetch_sub(1);
+            if (c != INVALID_SOCKET) closesocket(c);
+            ErrLog("EXC accept: unknown\n");
+            Sleep(100);
+        }
     }
 }
 
@@ -1776,13 +2270,18 @@ namespace {
 int VpApiVersion() { return VP_PROTOCOL_API_VERSION; }
 
 void VpInfo(VPProtocolInfo* out) {
-    out->name = L"HLS";
-    out->vendor = L"TTPlayer built-in (m3u8 -> local stream proxy)";
-    out->api_version = VP_PROTOCOL_API_VERSION;
+    if (!out) return;
+    try {
+        out->name = L"HLS";
+        out->vendor = L"TTPlayer built-in (m3u8 -> local stream proxy)";
+        out->api_version = VP_PROTOCOL_API_VERSION;
+    } catch (...) {
+    }
 }
 
 int VpProbe(const wchar_t* url) {
     if (!url) return 0;
+    try {
     std::wstring low = url;
     std::transform(low.begin(), low.end(), low.begin(), ::towlower);
     const size_t q = low.find(L'?');
@@ -1790,62 +2289,157 @@ int VpProbe(const wchar_t* url) {
     if (low.size() >= 5 && low.rfind(L".m3u8") == low.size() - 5) return 100;
     if (low.find(L"m3u8") != std::wstring::npos) return 90;
     return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// ★ 2026-12-08 健壮性：宿主在轮询线程/UI 线程都会调 Poll*，而旧实现
+//   VpClose 一进来就 delete 会话句柄，Poll* 可能正拿着同一个裸指针 →
+//   偶发 use-after-free 闪退。用全局集合登记句柄：Close 先从集合摘除并
+//   置 stop，轮询拿不到句柄就安全返回错误；已取到 shared_ptr 的轮询继续
+//   用引用计数保活，Close 等线程退出后才 delete 句柄。
+std::mutex g_sessions_mtx;
+std::unordered_set<std::shared_ptr<HlsState>*> g_live_sessions;
+
+std::shared_ptr<HlsState> GetSession(VPSession* s) {
+    if (!s) return {};
+    std::lock_guard<std::mutex> lk(g_sessions_mtx);
+    auto* holder = reinterpret_cast<std::shared_ptr<HlsState>*>(s);
+    if (!g_live_sessions.count(holder)) return {};
+    return *holder;
+}
+
+// 线程 join 也可能抛 system_error；异常绝不能从插件导出函数逃出去。
+void JoinNoThrow(std::thread& t) {
+    if (!t.joinable()) return;
+    try { t.join(); } catch (...) {}
+}
+
+void ShutdownState(const std::shared_ptr<HlsState>& st) {
+    if (!st) return;
+    st->stop.store(true);
+    if (st->listener != INVALID_SOCKET) {
+        closesocket(st->listener);   // 唤醒阻塞中的 accept()
+        st->listener = INVALID_SOCKET;
+    }
+    st->cv.notify_all();
+    JoinNoThrow(st->setup_th);
+    JoinNoThrow(st->sched_th);
+    for (auto& t : st->workers) JoinNoThrow(t);
+    JoinNoThrow(st->accept_th);
 }
 
 VPSession* VpOpen(const wchar_t* url, const VPHttpConfig* cfg,
                   wchar_t* out_media_url, int cch_media_url) {
     if (!url || !out_media_url || cch_media_url <= 0) return nullptr;
-    if (HlsProbe(url).empty()) return nullptr;
+    std::shared_ptr<HlsState> st;
+    bool ws_inited = false;
+    try {
+        if (HlsProbe(url).empty()) return nullptr;
 
-    if (g_ws_ref == 0) {
-        WSADATA wsa{};
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return nullptr;
+        if (g_ws_ref == 0) {
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return nullptr;
+        }
+        g_ws_ref++;
+        ws_inited = true;
+        CacheReset();
+
+        st = std::make_shared<HlsState>();
+        st->epoch = g_cache_epoch.load();   // CacheReset 已递增，绑定本会话代次
+        st->origin = url;
+        st->user_agent = cfg && cfg->user_agent ? cfg->user_agent : L"";
+        st->referer = cfg && cfg->referer ? cfg->referer : L"";
+        st->timeout_ms = cfg && cfg->timeout_ms > 0 ? cfg->timeout_ms : 8000;
+        // options JSON：{"headers":{"Referer":"...","Origin":"...","Cookie":"..."}}
+        // 或 {"referer":"...","user_agent":"..."}。统一写入 extra_headers，
+        // 后续所有 HTTP（m3u8/key/ts）都会携带，解决 403/防盗链。
+        if (cfg && cfg->options && *cfg->options) {
+            try {
+                const std::string js = WideToAscii(cfg->options);
+                auto j = nlohmann::json::parse(js, nullptr, false);
+                if (!j.is_discarded() && j.is_object()) {
+                    auto put = [&](const std::string& k, const std::string& v) {
+                        if (k.empty() || v.empty()) return;
+                        const std::wstring wk = AsciiToWide(k);
+                        const std::wstring wv = AsciiToWide(v);
+                        if (_wcsicmp(wk.c_str(), L"Referer") == 0) {
+                            if (st->referer.empty()) st->referer = wv;
+                        } else if (_wcsicmp(wk.c_str(), L"User-Agent") == 0) {
+                            if (st->user_agent.empty()) st->user_agent = wv;
+                        } else {
+                            st->extra_headers[wk] = wv;
+                        }
+                    };
+                    if (j.contains("referer") && j["referer"].is_string())
+                        put("Referer", j["referer"].get<std::string>());
+                    if (j.contains("user_agent") && j["user_agent"].is_string())
+                        put("User-Agent", j["user_agent"].get<std::string>());
+                    if (j.contains("headers") && j["headers"].is_object()) {
+                        for (auto it = j["headers"].begin();
+                             it != j["headers"].end(); ++it) {
+                            if (it.value().is_string())
+                                put(it.key(), it.value().get<std::string>());
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
+
+        // 本地监听 socket（随机端口）
+        st->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (st->listener == INVALID_SOCKET) {
+            g_ws_ref--;
+            return nullptr;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(st->listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            listen(st->listener, 8) != 0) {
+            closesocket(st->listener);
+            st->listener = INVALID_SOCKET;
+            g_ws_ref--;
+            return nullptr;
+        }
+        sockaddr_in bound{};
+        int blen = sizeof(bound);
+        getsockname(st->listener, reinterpret_cast<sockaddr*>(&bound), &blen);
+        st->port = ntohs(bound.sin_port);
+
+        swprintf(out_media_url, static_cast<size_t>(cch_media_url),
+                 L"http://127.0.0.1:%d/stream.ts", st->port);
+
+        st->setup_th = std::thread(SetupThread, st);
+        st->accept_th = std::thread(AcceptLoop, st);
+
+        // 裸指针出接口；VPClose 时统一回收。先登记再返回，避免窗口期。
+        auto* holder = new std::shared_ptr<HlsState>(st);
+        {
+            std::lock_guard<std::mutex> lk(g_sessions_mtx);
+            g_live_sessions.insert(holder);
+        }
+        return reinterpret_cast<VPSession*>(holder);
+    } catch (const std::exception& e) {
+        ErrLog("EXC open: %s\n", e.what());
+    } catch (...) {
+        ErrLog("EXC open: unknown\n");
     }
-    g_ws_ref++;
-    CacheReset();
-
-    auto st = std::make_shared<HlsState>();
-    st->epoch = g_cache_epoch.load();   // CacheReset 已递增，绑定本会话代次
-    st->origin = url;
-    st->user_agent = cfg && cfg->user_agent ? cfg->user_agent : L"";
-    st->referer = cfg && cfg->referer ? cfg->referer : L"";
-    st->timeout_ms = cfg && cfg->timeout_ms > 0 ? cfg->timeout_ms : 8000;
-
-    // 本地监听 socket（随机端口）
-    st->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (st->listener == INVALID_SOCKET) {
-        g_ws_ref--;
-        return nullptr;
+    if (st) {
+        ShutdownState(st);
+        st.reset();
     }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (bind(st->listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(st->listener, 8) != 0) {
-        closesocket(st->listener);
-        st->listener = INVALID_SOCKET;
-        g_ws_ref--;
-        return nullptr;
-    }
-    sockaddr_in bound{};
-    int blen = sizeof(bound);
-    getsockname(st->listener, reinterpret_cast<sockaddr*>(&bound), &blen);
-    st->port = ntohs(bound.sin_port);
-
-    swprintf(out_media_url, static_cast<size_t>(cch_media_url),
-             L"http://127.0.0.1:%d/stream.ts", st->port);
-
-    st->setup_th = std::thread(SetupThread, st);
-    st->accept_th = std::thread(AcceptLoop, st);
-
-    // 裸指针出接口；VPClose 时统一回收
-    return reinterpret_cast<VPSession*>(new std::shared_ptr<HlsState>(st));
+    if (ws_inited && g_ws_ref > 0) g_ws_ref--;
+    return nullptr;
 }
 
 int VpPoll(VPSession* s, wchar_t* out_err, int cch_err) {
-    if (!s) return VP_POLL_ERROR;
-    auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
+    try {
+    auto st = GetSession(s);
+    if (!st) return VP_POLL_ERROR;
     if (st->stop.load() || st->list_failed) {
         std::lock_guard<std::mutex> lk(st->mtx);
         if (out_err && cch_err > 0) {
@@ -1866,11 +2460,36 @@ int VpPoll(VPSession* s, wchar_t* out_err, int cch_err) {
     if ((first && first->state.load() == 2) || st->sizes_probed.load())
         return VP_POLL_READY;
     return VP_POLL_CONNECTING;
+    } catch (const std::exception& e) {
+        ErrLog("EXC poll: %s\n", e.what());
+        return VP_POLL_ERROR;
+    } catch (...) {
+        ErrLog("EXC poll: unknown\n");
+        return VP_POLL_ERROR;
+    }
+}
+
+// 媒体秒 → 分片序号：累加 #EXTINF 时长，定位 pos 所在片。
+// 调用方需持 st->mtx。找不到返回 -1。
+int IndexForMediaTime(const std::shared_ptr<HlsState>& st, double pos_sec) {
+    if (pos_sec < 0.0) return -1;
+    double acc = 0.0;
+    for (const auto& s : st->segs) {
+        if (!s) continue;
+        const double d = s->duration > 0.0 ? s->duration : 6.0;
+        if (acc + d > pos_sec) return s->index;
+        acc += d;
+    }
+    return -1;
 }
 
 // 播放前沿起连续就绪的秒数（state=2 且缓存命中；缓存逐出即断点）。
 double AheadReadySeconds(const std::shared_ptr<HlsState>& st, double cap) {
-    const int served = st->served_index.load();
+    // ★ 2026-12-09：缓冲百分比/秒数必须从「真实播放位置」起算。旧实现用
+    //   served_index（网络预读前沿），MF 预读到片尾后从片尾往后数=0 →
+    //   pct=0 → 宿主数据闸门冻结进度、反复重建。宿主已上报时用 play_pos。
+    const int reported = st->play_index.load();
+    const int served = reported >= 0 ? reported : st->served_index.load();
     double ready_sec = 0.0;
     std::lock_guard<std::mutex> lk(st->mtx);
     for (const auto& seg : st->segs) {
@@ -1893,69 +2512,127 @@ double AheadReadySeconds(const std::shared_ptr<HlsState>& st, double cap) {
 // 15 秒目标缓冲的比例。宿主用它把「正在缓冲」提示升级为「正在缓冲 n%」。
 // 未就绪 / 列表未就绪返回 0（正在缓冲且前方无数据），会话不可用返回 -1。
 int VpPollBuffering(VPSession* s) {
-    if (!s) return -1;
-    auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
-    if (st->stop.load() || st->list_failed || !st->list_ready.load())
+    try {
+        auto st = GetSession(s);
+        if (!st) return -1;
+        if (st->stop.load() || st->list_failed || !st->list_ready.load())
+            return -1;
+        constexpr double kTargetSeconds = 15.0;
+        const double ready_sec = AheadReadySeconds(st, kTargetSeconds);
+        if (ready_sec <= 0.0) return 0;
+        const double ratio = ready_sec / kTargetSeconds * 100.0;
+        return ratio >= 100.0 ? 100 : static_cast<int>(ratio);
+    } catch (const std::exception& e) {
+        ErrLog("EXC poll_buffering: %s\n", e.what());
         return -1;
-    constexpr double kTargetSeconds = 15.0;
-    const double ready_sec = AheadReadySeconds(st, kTargetSeconds);
-    if (ready_sec <= 0.0) return 0;
-    const double ratio = ready_sec / kTargetSeconds * 100.0;
-    return ratio >= 100.0 ? 100 : static_cast<int>(ratio);
+    } catch (...) {
+        return -1;
+    }
 }
 
 // 当前正在服务的分片在媒体时间轴上的起始秒（点播）。宿主用它校正 seek 后
 // MF 回退到关键帧造成的进度偏差（用户拖到 1418s、MF 从 1406s 关键帧解码）。
 // 直播 / 列表未就绪 / 未知返回 -1。
 double VpPollServedPos(VPSession* s) {
-    if (!s) return -1.0;
-    auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
-    if (st->stop.load() || st->list_failed || !st->list_ready.load())
-        return -1.0;
-    if (st->live.load()) return -1.0;
-    const int served = st->served_index.load();
-    if (served < 0) return -1.0;
-    double acc = 0.0;
-    {
-        std::lock_guard<std::mutex> lk(st->mtx);
-        for (const auto& seg : st->segs) {
-            if (!seg) continue;
-            if (seg->index >= served) break;
-            acc += seg->duration > 0.0 ? seg->duration : 6.0;
+    try {
+        auto st = GetSession(s);
+        if (!st) return -1.0;
+        if (st->stop.load() || st->list_failed || !st->list_ready.load())
+            return -1.0;
+        if (st->live.load()) return -1.0;
+        const int served = st->served_index.load();
+        if (served < 0) return -1.0;
+        double acc = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            for (const auto& seg : st->segs) {
+                if (!seg) continue;
+                if (seg->index >= served) break;
+                acc += seg->duration > 0.0 ? seg->duration : 6.0;
+            }
         }
+        return acc;
+    } catch (const std::exception& e) {
+        ErrLog("EXC poll_served: %s\n", e.what());
+        return -1.0;
+    } catch (...) {
+        return -1.0;
     }
-    return acc;
 }
 
 // 前方连续就绪秒数（cap 600）：进度条浅色缓冲段用——15s 百分比目标在
 // 长片上只有几像素，看不出预加载进度（用户反馈）。匹配 60min 持续缓冲水位。
 int VpPollBuffered(VPSession* s) {
-    if (!s) return -1;
-    auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
-    if (st->stop.load() || st->list_failed || !st->list_ready.load())
+    try {
+        auto st = GetSession(s);
+        if (!st) return -1;
+        if (st->stop.load() || st->list_failed || !st->list_ready.load())
+            return -1;
+        const double ready_sec = AheadReadySeconds(st, 600.0);
+        return static_cast<int>(ready_sec);
+    } catch (const std::exception& e) {
+        ErrLog("EXC poll_buffered: %s\n", e.what());
         return -1;
-    const double ready_sec = AheadReadySeconds(st, 600.0);
-    return static_cast<int>(ready_sec);
+    } catch (...) {
+        return -1;
+    }
+}
+
+// 宿主上报真实显示位置（秒）。插件把「播放前沿」与「网络预读前沿」分离：
+// 缓存逐出保护线、缓冲百分比都改用这里换算的 play_index，不再被 MF 的
+// 激进预读（served 冲到片尾）带偏。异常吞掉，绝不影响宿主 UI 线程。
+void VpReportPlayPos(VPSession* s, double pos_sec) {
+    try {
+        auto st = GetSession(s);
+        if (!st || pos_sec < 0.0) return;
+        st->play_pos_sec.store(pos_sec);
+        int idx = -1;
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            idx = IndexForMediaTime(st, pos_sec);
+        }
+        if (idx >= 0) {
+            st->play_index.store(idx);
+            // 只更新当前 epoch 的会话，避免旧会话残留线程污染新缓存。
+            if (st->epoch == g_cache_epoch.load())
+                g_play_protect_index.store(idx);
+        }
+    } catch (const std::exception& e) {
+        ErrLog("EXC report_play_pos: %s\n", e.what());
+    } catch (...) {}
 }
 
 void VpClose(VPSession* s) {
     if (!s) return;
-    auto st = *reinterpret_cast<std::shared_ptr<HlsState>*>(s);
-    delete reinterpret_cast<std::shared_ptr<HlsState>*>(s);
-    st->stop.store(true);
-    if (st->listener != INVALID_SOCKET) {
-        closesocket(st->listener);
-        st->listener = INVALID_SOCKET;
+    auto* holder = reinterpret_cast<std::shared_ptr<HlsState>*>(s);
+    std::shared_ptr<HlsState> st;
+    {
+        // 先从集合摘除：此后 Poll* 不再能把裸指针转成 shared_ptr，
+        // 已经取到引用的轮询由 shared_ptr 保活，不会 use-after-free。
+        std::lock_guard<std::mutex> lk(g_sessions_mtx);
+        auto it = g_live_sessions.find(holder);
+        if (it == g_live_sessions.end()) return;   // 重复 Close / 已关闭
+        st = *holder;
+        g_live_sessions.erase(it);
     }
-    st->cv.notify_all();
-    if (st->setup_th.joinable()) st->setup_th.join();
-    if (st->sched_th.joinable()) st->sched_th.join();
-    for (auto& t : st->workers) {
-        if (t.joinable()) t.join();
+    bool ws_inited = g_ws_ref > 0;
+    try {
+        ShutdownState(st);
+    } catch (const std::exception& e) {
+        ErrLog("EXC close: %s\n", e.what());
+    } catch (...) {
+        ErrLog("EXC close: unknown\n");
     }
-    if (st->accept_th.joinable()) st->accept_th.join();
     // 连接线程持 shared_ptr 自灭；最后一份引用释放即析构。
-    if (--g_ws_ref == 0) WSACleanup();
+    delete holder;
+    st.reset();
+    if (ws_inited) {
+        int left = --g_ws_ref;
+        if (left <= 0) {
+            g_ws_ref = 0;
+            WSACleanup();
+        }
+    }
 }
 
 } // namespace
@@ -1964,16 +2641,21 @@ void VpClose(VPSession* s) {
 extern "C" __declspec(dllexport)
 HRESULT WINAPI ttpGetVideoProtocol(VPProtocolApi* out) {
     if (!out) return E_POINTER;
-    out->api_version = VpApiVersion;
-    out->info = VpInfo;
-    out->probe = VpProbe;
-    out->open = VpOpen;
-    out->poll = VpPoll;
-    out->close = VpClose;
-    out->poll_buffering = VpPollBuffering;
-    out->poll_buffered = VpPollBuffered;
-    out->poll_served_pos = VpPollServedPos;
-    return S_OK;
+    try {
+        out->api_version = VpApiVersion;
+        out->info = VpInfo;
+        out->probe = VpProbe;
+        out->open = VpOpen;
+        out->poll = VpPoll;
+        out->close = VpClose;
+        out->poll_buffering = VpPollBuffering;
+        out->poll_buffered = VpPollBuffered;
+        out->poll_served_pos = VpPollServedPos;
+        out->report_play_pos = VpReportPlayPos;
+        return S_OK;
+    } catch (...) {
+        return E_FAIL;
+    }
 }
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {

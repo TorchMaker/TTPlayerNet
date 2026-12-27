@@ -439,7 +439,12 @@
     var inited = false;            // app.init 是否已成功（真实数据模式开关）
     var curTab = "music";
     var videoCards = [];           // 扁平卡片表（data-idx → 卡片对象）
-    var videoEpisodes = [];        // 扁平选集表（data-ep → {card,line,ep}）
+    var videoEpisodes = [];        // 当前线路的选集表（data-ep → {card,line,ep}）
+    var videoLines = [];           // 当前详情返回的线路（源）列表
+    var videoActiveLine = 0;       // 当前选中的线路下标
+    var videoActiveLineName = "";  // 当前线路名（刷新详情时尽量保持）
+    var videoCurrentCard = null;   // 当前详情对应的卡片
+    var videoCurrentResult = null; // 当前详情回执（切线路时重绘用）
     var videoHomeBusy = false;
     var videoHomeGot = false;
     var homeEvtTimer = null;
@@ -778,8 +783,15 @@
             if (c[k] !== undefined && c[k] !== null) payload[k] = c[k];
         });
         setStatus("info", "正在加载《" + (c.title || "") + "》的选集…");
+        $("episode-line-select").innerHTML = "";
+        $("episode-lines").hidden = true;
         $("episode-list").innerHTML = '<div class="loading" style="flex:1 1 100%">正在加载选集…</div>';
         videoEpisodes = [];
+        videoLines = [];
+        videoActiveLine = 0;
+        videoActiveLineName = "";
+        videoCurrentCard = null;
+        videoCurrentResult = null;
         // 详情取选集走网络、可能远超 5s：原站详情（6s）失败后还有跨源同名
         // 回退（18s）+ 直链前置扫描（最长 25s），串行最坏情况超过 30s ——
         // 曾表现为「bridge timeout after 30000ms」。放宽到 60s（协议注释同步）。
@@ -800,31 +812,98 @@
             }
         }).catch(function (e) {
             setStatus("error", "加载选集失败：" + errmsg(e));
+            $("episode-line-select").innerHTML = "";
+            $("episode-lines").hidden = true;
             $("episode-list").innerHTML = '<div class="empty" style="flex:1 1 100%">选集加载失败，请重试</div>';
             videoEpisodes = [];
+            videoLines = [];
         });
     }
 
+    function lineHasPlayable(ln) {
+        return !!(ln && Array.isArray(ln.episodes) && ln.episodes.some(function (ep) {
+            return ep && ep.url;
+        }));
+    }
+
+    // 按线路（源）展示选集：右侧只列当前线路的集数，切换线路用上方 tabs。
+    // 以前把 lines 全部铺平，多线路站点同一集会重复出现很多次。
     function renderEpisodes(card, r) {
-        var lines = Array.isArray(r.lines) ? r.lines : [];
-        var multi = lines.length > 1;
+        var raw = Array.isArray(r.lines) ? r.lines : [];
+        videoCurrentCard = card;
+        videoCurrentResult = r;
+        videoLines = raw.filter(function (ln) {
+            return ln && Array.isArray(ln.episodes) && ln.episodes.length > 0;
+        });
+        if (!videoLines.length) {
+            $("episode-line-select").innerHTML = "";
+            $("episode-lines").hidden = true;
+            $("episode-list").innerHTML = '<div class="empty" style="flex:1 1 100%">' +
+                esc(r.message || "该视频暂无可播放选集") + "</div>";
+            setStatus("info", r.message || "该视频暂无可播放选集");
+            videoEpisodes = [];
+            return;
+        }
+        var prefer = videoActiveLineName || card.line || "";
+        var active = 0;
+        if (prefer) {
+            for (var i = 0; i < videoLines.length; ++i) {
+                if ((videoLines[i].name || "") === prefer) { active = i; break; }
+            }
+        }
+        // 选中的线路没有可播地址时，退到第一条有可播地址的线路
+        if (!lineHasPlayable(videoLines[active])) {
+            for (var j = 0; j < videoLines.length; ++j) {
+                if (lineHasPlayable(videoLines[j])) { active = j; break; }
+            }
+        }
+        videoActiveLine = active;
+        videoActiveLineName = videoLines[active].name || "";
+        renderEpisodeLine();
+    }
+
+    function renderEpisodeLine() {
+        var card = videoCurrentCard || {};
+        var r = videoCurrentResult || {};
+        var lines = videoLines;
+        if (!lines.length) return;
+        if (videoActiveLine < 0 || videoActiveLine >= lines.length) videoActiveLine = 0;
+        var ln = lines[videoActiveLine];
+        videoActiveLineName = ln.name || "";
         videoEpisodes = [];
         var html = "";
-        lines.forEach(function (ln) {
-            (Array.isArray(ln.episodes) ? ln.episodes : []).forEach(function (ep) {
-                var i = videoEpisodes.push({ card: card, line: ln.name || "", ep: ep }) - 1;
-                var label = multi && ln.name
-                    ? ln.name + " · " + (ep.name || "")
-                    : (ep.name || "第 " + (i + 1) + " 集");
-                html += '<button class="episode" type="button" data-ep="' + i + '">' + esc(label) + "</button>";
-            });
+        (ln.episodes || []).forEach(function (ep) {
+            if (!ep || !ep.url) return;
+            var i = videoEpisodes.push({ card: card, line: ln.name || "", ep: ep }) - 1;
+            var label = ep.name || ("第 " + (i + 1) + " 集");
+            html += '<button class="episode" type="button" data-ep="' + i + '">' + esc(label) + "</button>";
         });
+        var linesBox = $("episode-lines");
+        var lineSelect = $("episode-line-select");
+        if (lines.length > 1) {
+            var options = "";
+            lines.forEach(function (line, idx) {
+                var count = Array.isArray(line.episodes) ? line.episodes.length : 0;
+                options += '<option value="' + idx + '"' +
+                    (idx === videoActiveLine ? " selected" : "") + ">" +
+                    esc((line.name || ("线路 " + (idx + 1))) + " (" + count + " 集)") +
+                    "</option>";
+            });
+            lineSelect.innerHTML = options;
+            lineSelect.value = String(videoActiveLine);
+            linesBox.hidden = false;
+        } else {
+            lineSelect.innerHTML = "";
+            linesBox.hidden = true;
+        }
         if (html) {
             $("episode-list").innerHTML = html;
-            setStatus("info", r.message || ("《" + (r.title || card.title || "") + "》已加载 " + videoEpisodes.length + " 个选集"));
+            setStatus("info", r.message || ("《" + (r.title || card.title || "") + "》 " +
+                (ln.name || "") + " · 已加载 " + videoEpisodes.length + " 集"));
         } else {
-            $("episode-list").innerHTML = '<div class="empty" style="flex:1 1 100%">' + esc(r.message || "该视频暂无可播放选集") + "</div>";
-            setStatus("info", r.message || "该视频暂无可播放选集");
+            $("episode-list").innerHTML = '<div class="empty" style="flex:1 1 100%">' +
+                esc(r.message || "该线路暂无可播放选集") + "</div>";
+            setStatus("info", r.message || "该线路暂无可播放选集");
         }
     }
 
@@ -1294,6 +1373,15 @@
     $("episode-list").addEventListener("click", function (e) {
         var btn = e.target.closest(".episode");
         if (btn) playEpisode(btn);
+    });
+
+    // 线路（源）下拉切换 → 只重绘该线路的选集
+    $("episode-line-select").addEventListener("change", function (e) {
+        var idx = Number(e.target.value);
+        if (!isFinite(idx) || idx < 0 || idx >= videoLines.length) return;
+        videoActiveLine = idx;
+        videoActiveLineName = videoLines[idx].name || "";
+        renderEpisodeLine();
     });
 
     // 导入视频源（顶栏按钮，仅视频页签显示；对话框模态：结果主要靠

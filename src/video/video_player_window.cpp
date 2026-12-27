@@ -21,8 +21,14 @@
 #include <cwctype>
 
 #include <nlohmann/json.hpp>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 
 #include <windows.h>
+#include <winhttp.h>
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winhttp.lib")
+#include <commctrl.h>
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <mfapi.h>
@@ -70,6 +76,13 @@ namespace {
 // 在 Shutdown 之后仍可能投递在途的 ERROR / ENDED / PAUSE 事件，会把新会话的
 // playing / error_text 打回去、误显示「播放失败」并藏掉渲染子窗口。
 std::atomic<unsigned> g_media_engine_serial{0};
+
+// ★ 2026-12-10「卡顿 → 切源 → 从头开始」恢复策略：
+//   同一条线路先原地按当前位置重开若干次，仍持续失败才允许自动换源。
+//   （旧实现：预判前方无缓冲 5s 直接换源；后端错误只重试 1 次就换源。）
+constexpr int kMaxErrorRetries = 3;        // 播放中后端错误：同源重建次数
+constexpr int kMaxSameSourceReloads = 4;   // 单条线路累计原地重载上限
+constexpr DWORD kRecoverCooldownMs = 8000; // 两次原地重载的最小间隔
 
 class MediaEngineNotify : public IMFMediaEngineNotify {
 public:
@@ -397,6 +410,829 @@ struct ResolvedMedia {
     std::map<std::string, std::string> headers;
 };
 
+void AppendUiLog(const std::string& text);
+void AppendPlayFailLog(const std::string& text);
+
+// ───────────────────── WebView2 hls.js 本地播放桥（根治 MF chunked 假 EOF/时钟） ─────────────────────
+// 原理（与 TVBox Desktop 同构）：Chromium <video> + hls.js（MSE）直接播放远端 m3u8，
+// 本地回环 HTTP 服务只做两件事：
+//   1) 托管本地 HTML 页与 hls.min.js（同源 http://127.0.0.1:<port>/，无跨域问题）；
+//   2) 作为透明上游中转拉 m3u8 / AES key / TS / fMP4 分片，在上游请求上正确附带
+//      Referer / Origin / UA / 自定义头 / Range，并把 m3u8 内的分片、子列表、key、
+//      init 段 URI 全部改写成本服务地址。
+// 视频解码、缓冲、seek、码率自适应全由 hls.js 处理，不再产生无长度拼接 TS 流，
+// 也从机制上消除了「假 EOF 触发播完」「GetCurrentTime 归零」「SetCurrentTime 无效」。
+struct HlsWebServerState {
+    std::atomic<bool> stop{false};
+    SOCKET listener = INVALID_SOCKET;
+    int port = 0;
+    double start_sec = 0.0;
+    std::string playlist_url;
+    std::string ua;
+    std::string referer;
+    std::map<std::string, std::string> headers;
+    std::string hls_js;             // 内存中的 hls.min.js（启动时一次读入）
+    std::atomic<bool> drop_referer{false};
+    std::atomic<bool> prefer_no_proxy{false};
+};
+
+std::string HlsUrlEncode(const std::string& s) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+std::string HlsUrlDecode(const std::string& s) {
+    auto hexv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            const int h = hexv(s[i + 1]), l = hexv(s[i + 2]);
+            if (h >= 0 && l >= 0) {
+                out.push_back(static_cast<char>((h << 4) | l));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::string HlsWideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring HlsUtf8ToWide(const std::string& u) {
+    if (u.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring out(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, out.data(), n);
+    return out;
+}
+
+std::string HlsTrim(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    const size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+std::string HlsLower(const std::string& s) {
+    std::string o = s;
+    for (char& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return o;
+}
+
+std::string HlsNormalizePath(const std::string& path) {
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= path.size()) {
+        const size_t slash = path.find('/', pos);
+        const size_t end = slash == std::string::npos ? path.size() : slash;
+        const std::string seg = path.substr(pos, end - pos);
+        if (seg == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else parts.push_back("..");
+        } else if (!seg.empty() && seg != ".") {
+            parts.push_back(seg);
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    std::string out = "/";
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += "/";
+        out += parts[i];
+    }
+    if (!path.empty() && path.back() == '/' && out.size() > 1) out += "/";
+    return out;
+}
+
+std::string HlsResolveUrl(const std::string& base, const std::string& rel_in) {
+    std::string rel = HlsTrim(rel_in);
+    if (rel.empty()) return base;
+    const std::string low = HlsLower(rel);
+    if (low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0) return rel;
+    if (rel.rfind("//", 0) == 0) {
+        const size_t sc = base.find("://");
+        const std::string scheme = sc == std::string::npos ? "https" : base.substr(0, sc);
+        return scheme + ":" + rel;
+    }
+    const size_t scheme_pos = base.find("://");
+    if (scheme_pos == std::string::npos) return rel;
+    const size_t auth_start = scheme_pos + 3;
+    const size_t slash_pos = base.find('/', auth_start);
+    const std::string origin = slash_pos == std::string::npos
+                                   ? base : base.substr(0, slash_pos);
+    if (rel[0] == '/') {
+        std::string p = rel, q;
+        const size_t qpos = p.find_first_of("?#");
+        if (qpos != std::string::npos) { q = p.substr(qpos); p = p.substr(0, qpos); }
+        return origin + HlsNormalizePath(p) + q;
+    }
+    std::string bpath = slash_pos == std::string::npos ? "/" : base.substr(slash_pos);
+    const size_t bq = bpath.find_first_of("?#");
+    if (bq != std::string::npos) bpath = bpath.substr(0, bq);
+    const size_t last_slash = bpath.find_last_of('/');
+    const std::string dir = last_slash == std::string::npos ? "/" : bpath.substr(0, last_slash + 1);
+    std::string full = dir + rel, q;
+    const size_t qpos = full.find_first_of("?#");
+    if (qpos != std::string::npos) { q = full.substr(qpos); full = full.substr(0, qpos); }
+    return origin + HlsNormalizePath(full) + q;
+}
+
+std::wstring HlsEscapeWideUrl(const std::string& u8) {
+    std::wstring w = HlsUtf8ToWide(u8.substr(0, u8.find('#')));
+    static const char* kHex = "0123456789ABCDEF";
+    const std::string raw = HlsWideToUtf8(w);
+    std::string enc;
+    enc.reserve(raw.size() + 16);
+    for (unsigned char c : raw) {
+        if (c >= 0x80 || c == ' ' || c == '"' || c == '<' || c == '>' || c == '`') {
+            enc.push_back('%');
+            enc.push_back(kHex[(c >> 4) & 0xF]);
+            enc.push_back(kHex[c & 0xF]);
+        } else {
+            enc.push_back(static_cast<char>(c));
+        }
+    }
+    return HlsUtf8ToWide(enc);
+}
+
+struct HlsFetchOut {
+    DWORD status = 0;
+    std::vector<std::uint8_t> body;
+    std::string content_type;
+    std::string content_range;
+    std::string final_url;
+    std::string err;                // 失败阶段（诊断日志用）
+};
+
+bool HlsHttpFetchOnce(const std::string& url, const std::string& ua,
+                      const std::string& referer,
+                      const std::map<std::string, std::string>& headers,
+                      const std::string& range_header, bool no_proxy,
+                      HlsFetchOut* out) {
+    out->status = 0;
+    out->body.clear();
+    out->err.clear();
+    std::string cur = url;
+    for (int hop = 0; hop < 4; ++hop) {
+        const std::wstring wurl = HlsEscapeWideUrl(cur);
+        URL_COMPONENTSW uc{};
+        uc.dwStructSize = sizeof(uc);
+        uc.dwHostNameLength = 1;
+        uc.dwUrlPathLength = 1;
+        uc.dwExtraInfoLength = 1;
+        if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) { out->err = "crack"; return false; }
+        const bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
+        const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+        std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+        if (uc.dwExtraInfoLength && uc.lpszExtraInfo)
+            path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+        if (path.empty()) path = L"/";
+        const size_t hf = path.find(L'#');
+        if (hf != std::wstring::npos) path.resize(hf);
+
+        const std::wstring ua_w = ua.empty()
+            ? L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            : HlsUtf8ToWide(ua);
+        HINTERNET ses = WinHttpOpen(
+            ua_w.c_str(),
+            no_proxy ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!ses) { out->err = "winhttp_open"; return false; }
+        WinHttpSetTimeouts(ses, 10000, 10000, 15000, 15000);
+        HINTERNET con = WinHttpConnect(ses, host.c_str(),
+                                       uc.nPort ? uc.nPort : (https ? 443 : 80), 0);
+        if (!con) { WinHttpCloseHandle(ses); out->err = "connect"; return false; }
+        HINTERNET req = WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr,
+                                           WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                           https ? WINHTTP_FLAG_SECURE : 0);
+        bool ok = false;
+        if (req) {
+            if (https) {
+                DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                              SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                              SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                              SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+                WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+            }
+            DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
+            std::wstring extra;
+            if (!referer.empty())
+                extra += L"Referer: " + HlsUtf8ToWide(referer) + L"\r\n";
+            for (const auto& kv : headers) {
+                std::string k = HlsLower(kv.first);
+                if (kv.first.empty() || kv.second.empty()) continue;
+                if (k == "user-agent" || k == "referer" || k == "range" ||
+                    k == "host" || k == "connection" || k == "content-length" ||
+                    k == "accept-encoding") continue;
+                extra += HlsUtf8ToWide(kv.first) + L": " + HlsUtf8ToWide(kv.second) + L"\r\n";
+            }
+            if (!range_header.empty())
+                extra += L"Range: " + HlsUtf8ToWide(range_header) + L"\r\n";
+            if (!extra.empty())
+                WinHttpAddRequestHeaders(req, extra.c_str(), static_cast<DWORD>(-1),
+                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                DWORD status = 0, ssz = sizeof(status);
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+                out->status = status;
+                wchar_t ctbuf[512]{};
+                DWORD ctsz = sizeof(ctbuf);
+                if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_TYPE,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, ctbuf, &ctsz,
+                                        WINHTTP_NO_HEADER_INDEX) && ctsz > 2)
+                    out->content_type = HlsWideToUtf8(std::wstring(ctbuf, (ctsz - 2) / sizeof(wchar_t)));
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    wchar_t loc[4096]{};
+                    DWORD lsz = sizeof(loc);
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                            loc, &lsz, WINHTTP_NO_HEADER_INDEX) && lsz > 2) {
+                        std::string next = HlsResolveUrl(cur, HlsWideToUtf8(std::wstring(loc, (lsz - 2) / sizeof(wchar_t))));
+                        WinHttpCloseHandle(req);
+                        WinHttpCloseHandle(con);
+                        WinHttpCloseHandle(ses);
+                        if (!next.empty() && next != cur) { cur = next; continue; }
+                        out->err = "redirect";
+                        return false;
+                    }
+                }
+                // 从原始响应头里精确提取 Content-Range（供 fMP4 字节范围请求透传）。
+                {
+                    DWORD rawlen = 0;
+                    WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &rawlen, WINHTTP_NO_HEADER_INDEX);
+                    if (rawlen > 0 && rawlen < 65536) {
+                        std::wstring raw(rawlen / sizeof(wchar_t) + 1, L'\0');
+                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                                                WINHTTP_HEADER_NAME_BY_INDEX, raw.data(), &rawlen,
+                                                WINHTTP_NO_HEADER_INDEX)) {
+                            raw.resize(rawlen / sizeof(wchar_t));
+                            size_t lp = 0;
+                            while (lp < raw.size()) {
+                                size_t le = raw.find(L'\n', lp);
+                                if (le == std::wstring::npos) le = raw.size();
+                                std::wstring line = raw.substr(lp, le - lp);
+                                if (!line.empty() && line.back() == L'\r') line.pop_back();
+                                std::wstring lline = line;
+                                for (auto& ch : lline) ch = towlower(ch);
+                                if (lline.rfind(L"content-range:", 0) == 0) {
+                                    out->content_range = HlsTrim(HlsWideToUtf8(line.substr(14)));
+                                    break;
+                                }
+                                lp = le + 1;
+                            }
+                        }
+                    }
+                }
+                bool read_ok = true;
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!WinHttpQueryDataAvailable(req, &avail)) { read_ok = false; break; }
+                    if (avail == 0) break;
+                    if (out->body.size() + avail > 64u * 1024u * 1024u) { read_ok = false; break; }
+                    const size_t old = out->body.size();
+                    out->body.resize(old + avail);
+                    DWORD got = 0;
+                    if (!WinHttpReadData(req, out->body.data() + old, avail, &got)) {
+                        read_ok = false; break;
+                    }
+                    out->body.resize(old + got);
+                    if (got == 0) break;
+                }
+                out->final_url = cur;
+                ok = read_ok;
+                if (!read_ok) out->err = "read";
+            } else {
+                out->err = "sendrecv";
+            }
+            WinHttpCloseHandle(req);
+        } else {
+            out->err = "openreq";
+        }
+        WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+        return ok;
+    }
+    out->err = "hops";
+    return false;
+}
+
+bool HlsFetchUpstream(const std::string& url, const std::shared_ptr<HlsWebServerState>& st,
+                      const std::string& range_header, HlsFetchOut* out) {
+    std::string ref = st->drop_referer.load() ? "" : st->referer;
+    if (ref.empty()) {
+        const size_t sp = url.find("://");
+        if (sp != std::string::npos) {
+            const size_t sl = url.find('/', sp + 3);
+            ref = url.substr(0, sl == std::string::npos ? url.size() : sl) + "/";
+        }
+    }
+    const bool no_proxy = st->prefer_no_proxy.load();
+    auto good = [](const HlsFetchOut& r) {
+        return r.status >= 200 && r.status < 300;
+    };
+    // ★ 系统代理（如 Clash/FastGithub）对部分视频源会返回 403/407/502 而不是
+    //   连接失败。旧逻辑只要「收到 HTTP 响应」就当成功返回，403 响应体被当成
+    //   m3u8 判成 not m3u8 → 页面黑屏无法播放。这里只要非 2xx 就回退直连重试，
+    //   直连成功则记住 prefer_no_proxy，后续分片请求直接走直连。
+    HlsFetchOut first;
+    const bool got = HlsHttpFetchOnce(url, st->ua, ref, st->headers,
+                                      range_header, no_proxy, &first);
+    if ((!got || !good(first)) && !no_proxy) {
+        HlsFetchOut direct;
+        if (HlsHttpFetchOnce(url, st->ua, ref, st->headers, range_header,
+                             true, &direct) && good(direct)) {
+            st->prefer_no_proxy.store(true);
+            *out = std::move(direct);
+            return true;
+        }
+    }
+    if (!got) {
+        *out = std::move(first);
+        return false;
+    }
+    *out = std::move(first);
+    if ((out->status == 403 || out->status == 401) && !ref.empty()) {
+        HlsFetchOut r2;
+        if (HlsHttpFetchOnce(url, st->ua, "", st->headers, range_header,
+                             st->prefer_no_proxy.load(), &r2) &&
+            good(r2)) {
+            st->drop_referer.store(true);
+            *out = std::move(r2);
+        }
+    }
+    return true;
+}
+
+std::string HlsRewritePlaylist(const std::string& text, const std::string& base_url) {
+    std::string out;
+    out.reserve(text.size() + 4096);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string ln = text.substr(pos, eol - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        pos = eol == text.size() ? eol : eol + 1;
+        std::string t = HlsTrim(ln);
+        if (t.empty()) { out += "\n"; continue; }
+        if (t[0] == '#') {
+            size_t up = ln.find("URI=\"");
+            char quote = '"';
+            if (up == std::string::npos) {
+                up = ln.find("URI='");
+                quote = '\'';
+            }
+            if (up != std::string::npos) {
+                const size_t vs = up + 5;
+                const size_t ve = ln.find(quote, vs);
+                if (ve != std::string::npos) {
+                    const std::string absu = HlsResolveUrl(base_url, ln.substr(vs, ve - vs));
+                    ln = ln.substr(0, vs) + "/p?u=" + HlsUrlEncode(absu) + ln.substr(ve);
+                }
+            }
+            out += ln + "\n";
+        } else {
+            const std::string absu = HlsResolveUrl(base_url, t);
+            out += "/p?u=" + HlsUrlEncode(absu) + "\n";
+        }
+    }
+    return out;
+}
+
+bool HlsSendAllSocket(SOCKET s, const void* data, size_t n) {
+    if (!data || n == 0) return true;
+    const char* p = static_cast<const char*>(data);
+    size_t left = n;
+    while (left > 0) {
+        const int k = send(s, p, static_cast<int>(left > 65536 ? 65536 : left), 0);
+        if (k <= 0) return false;
+        p += k; left -= static_cast<size_t>(k);
+    }
+    return true;
+}
+
+void HlsSendResponse(SOCKET s, DWORD code, const char* reason, const std::string& ctype,
+                     const void* data, size_t len, const std::string& extra = {}) {
+    char head[768];
+    const int hn = std::snprintf(
+        head, sizeof(head),
+        "HTTP/1.1 %lu %s\r\nContent-Type: %s\r\nContent-Length: %llu\r\n"
+        "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
+        "Connection: close\r\n%s\r\n",
+        static_cast<unsigned long>(code), reason, ctype.c_str(),
+        static_cast<unsigned long long>(len), extra.c_str());
+    if (hn <= 0) return;
+    if (!HlsSendAllSocket(s, head, static_cast<size_t>(hn))) return;
+    if (len > 0 && data) HlsSendAllSocket(s, data, len);
+}
+
+const char* kHlsWebPage = R"TTPHTML(<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>TTPlayer HLS</title>
+<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;-webkit-user-select:none;user-select:none;cursor:default}video{width:100%;height:100%;object-fit:contain;background:#000}</style>
+<script>
+window.__ttpPost = function(s){
+  try{ if(window.chrome && window.chrome.webview) window.chrome.webview.postMessage('TTPEV:'+s); }catch(e){}
+};
+window.onerror = function(m, src, line, col){
+  window.__ttpPost('jserr:' + String(m) + '@' + String(line) + ':' + String(col));
+  return false;
+};
+window.__ttpPost('boot');
+</script>
+<script src="/hls.min.js" onerror="window.__ttpPost('fatal:js-load')"></script>
+</head><body>
+<video id="v" autoplay playsinline></video>
+<script>
+(function(){
+  function post(s){ window.__ttpPost(s); }
+  var v = document.getElementById('v');
+  var START = __START_SEC__;
+  var playedOnce = false, manifestAt = 0, watchSent = 0, netErrs = 0, autoMuted = false;
+  var startedAt = Date.now();
+  v.addEventListener('playing', function(){
+    playedOnce = true;
+    if (autoMuted) { autoMuted = false; try { v.muted = false; } catch(e){} }
+    post('playing');
+  });
+  v.addEventListener('pause', function(){ post('paused'); });
+  v.addEventListener('waiting', function(){ post('waiting'); });
+  v.addEventListener('error', function(){
+    try { post('fatal:video:' + (v.error ? v.error.code : 0)); } catch(e){ post('fatal:video'); }
+  });
+  post('script:hls=' + (window.Hls ? '1' : '0'));
+  if (!window.Hls || !Hls.isSupported()) { post('fatal:hls-unsupported'); return; }
+  var hls = new Hls({
+    maxBufferLength: 30,
+    backBufferLength: 30,
+    startPosition: (START > 0 ? START : -1),
+    manifestLoadingTimeOut: 15000,
+    manifestLoadingMaxRetry: 3,
+    levelLoadingTimeOut: 15000,
+    levelLoadingMaxRetry: 4,
+    fragLoadingTimeOut: 20000,
+    fragLoadingMaxRetry: 4,
+    abrEwmaDefaultEstimate: 4e6
+  });
+  var recovered = 0, lastPlayMs = 0, bestPicked = false;
+  function tryPlay(){
+    try {
+      var p = v.play();
+      if (p && p.catch) p.catch(function(e){
+        post('play-rejected:' + (e && e.name ? e.name : 'err'));
+        // 自动播放策略拦截有声播放时，先静音起播，playing 后再取消静音。
+        if (!autoMuted) {
+          autoMuted = true;
+          try { v.muted = true; } catch(e2){}
+          try {
+            var p2 = v.play();
+            if (p2 && p2.catch) p2.catch(function(e3){ post('play-rejected2:' + (e3 && e3.name ? e3.name : 'err')); });
+          } catch(e4) {}
+        }
+      });
+    } catch(e) { post('play-throw'); }
+  }
+  hls.loadSource('/index.m3u8');
+  hls.attachMedia(v);
+  v.addEventListener('playing', function(){
+    var now = Date.now();
+    if (lastPlayMs && now - lastPlayMs > 15000) recovered = 0;
+    lastPlayMs = now;
+  });
+  v.addEventListener('canplay', tryPlay);
+  v.addEventListener('loadedmetadata', tryPlay);
+  hls.on(Hls.Events.MANIFEST_PARSED, function(_, data){
+    recovered = 0;
+    manifestAt = Date.now();
+    var lv = (data && data.levels) ? data.levels.length : 0;
+    post('manifest levels=' + lv);
+    if (!bestPicked && data && data.levels && data.levels.length >= 2) {
+      bestPicked = true;
+      var best = 0, bestScore = (data.levels[0].height || 0) * 1e6 + (data.levels[0].bitrate || 0);
+      for (var i = 1; i < data.levels.length; i++) {
+        var sc = (data.levels[i].height || 0) * 1e6 + (data.levels[i].bitrate || 0);
+        if (sc > bestScore) { best = i; bestScore = sc; }
+      }
+      if (best > 0) hls.nextLevel = best;
+    }
+    tryPlay();
+  });
+  hls.on(Hls.Events.LEVEL_LOADED, function(_, data){
+    if (data && data.details) post('level loaded frags=' + data.details.fragments.length);
+  });
+  hls.on(Hls.Events.ERROR, function(_, data){
+    if (!data) return;
+    if (!data.fatal) {
+      if (netErrs < 3) { netErrs++; post('neterr:' + (data.type || '') + ':' + (data.details || '')); }
+      return;
+    }
+    if (recovered < 2 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+      recovered++; hls.startLoad(); post('recover-network'); return;
+    }
+    if (recovered < 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+      recovered++; hls.recoverMediaError(); post('recover-media'); return;
+    }
+    post('fatal:' + (data.type || '') + ':' + (data.details || ''));
+  });
+  // 看门狗：20s 还没解析出 manifest，或解析后 15s 仍没开始播放 → 上报状态
+  setInterval(function(){
+    var now = Date.now();
+    if (!manifestAt && now - startedAt > 25000 && watchSent === 0) {
+      watchSent = 1;
+      post('fatal:manifest-timeout');
+      return;
+    }
+    if (manifestAt && !playedOnce && now - manifestAt > 15000 && watchSent === 0) {
+      watchSent = 1;
+      post('stalled:rs=' + v.readyState + ':net=' + v.networkState +
+           ':ct=' + v.currentTime.toFixed(2) + ':buf=' + v.buffered.length +
+           ':paused=' + (v.paused ? 1 : 0));
+      tryPlay();
+    }
+  }, 1000);
+})();
+</script></body></html>)TTPHTML";
+
+std::atomic<int> g_hls_web_req_seq{0};
+
+std::string HlsShort(const std::string& s, size_t n) {
+    std::string t = s;
+    for (char& c : t)
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    return t.size() <= n ? t : t.substr(0, n) + "...";
+}
+
+void HlsWebServeClient(SOCKET c, std::shared_ptr<HlsWebServerState> st) {
+    int tv = 15000;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    std::string req;
+    char buf[4096];
+    while (req.size() < 32768 && req.find("\r\n\r\n") == std::string::npos) {
+        const int k = recv(c, buf, sizeof(buf), 0);
+        if (k <= 0) { closesocket(c); return; }
+        req.append(buf, static_cast<size_t>(k));
+    }
+    std::string method, target;
+    {
+        const size_t sp1 = req.find(' ');
+        const size_t sp2 = sp1 == std::string::npos ? std::string::npos : req.find(' ', sp1 + 1);
+        if (sp1 != std::string::npos && sp2 != std::string::npos) {
+            method = req.substr(0, sp1);
+            target = req.substr(sp1 + 1, sp2 - sp1 - 1);
+        }
+    }
+    std::string range;
+    for (size_t pos = 0; pos < req.size();) {
+        size_t eol = req.find("\r\n", pos);
+        if (eol == std::string::npos) break;
+        std::string line = req.substr(pos, eol - pos);
+        if (line.size() > 6 && HlsLower(line.substr(0, 6)) == "range:") {
+            range = HlsTrim(line.substr(6));
+            break;
+        }
+        pos = eol + 2;
+    }
+    const std::string path_only = target.substr(0, target.find('?'));
+    const int req_seq = g_hls_web_req_seq.fetch_add(1, std::memory_order_relaxed);
+    if (req_seq < 24)
+        AppendUiLog("HLSWEB req #" + std::to_string(req_seq) + " " + method +
+                    " " + HlsShort(path_only, 40) +
+                    (range.empty() ? "" : " range=" + HlsShort(range, 32)));
+    try {
+        if (method != "GET" && method != "HEAD") {
+            HlsSendResponse(c, 405, "Method Not Allowed", "text/plain", nullptr, 0);
+        } else if (path_only == "/" || path_only == "/index.html") {
+            std::string html = kHlsWebPage;
+            char b[32];
+            std::snprintf(b, sizeof(b), "%.3f", st->start_sec);
+            const std::string stxt(b);
+            const size_t at = html.find("__START_SEC__");
+            if (at != std::string::npos)
+                html.replace(at, sizeof("__START_SEC__") - 1, stxt);
+            HlsSendResponse(c, 200, "OK", "text/html; charset=utf-8",
+                            method == "HEAD" ? nullptr : html.data(),
+                            method == "HEAD" ? 0 : html.size());
+        } else if (path_only == "/hls.min.js") {
+            HlsSendResponse(c, 200, "OK", "application/javascript; charset=utf-8",
+                            method == "HEAD" ? nullptr : st->hls_js.data(),
+                            method == "HEAD" ? 0 : st->hls_js.size());
+        } else if (path_only == "/index.m3u8") {
+            HlsFetchOut out;
+            if (!HlsFetchUpstream(st->playlist_url, st, "", &out)) {
+                AppendUiLog("HLSWEB index FAIL err=" + out.err + " status=" +
+                            std::to_string(out.status) + " up=" +
+                            HlsShort(st->playlist_url, 120));
+                HlsSendResponse(c, 502, "Bad Gateway", "text/plain", "fetch failed", 11);
+            } else {
+                std::string body(out.body.begin(), out.body.end());
+                const std::string head = body.substr(0, 256);
+                if (head.find("#EXTM3U") == std::string::npos) {
+                    AppendUiLog("HLSWEB index not-m3u8 status=" +
+                                std::to_string(out.status) + " bytes=" +
+                                std::to_string(body.size()) + " ct=" +
+                                HlsShort(out.content_type, 40) + " head=" +
+                                HlsShort(head, 90));
+                    HlsSendResponse(c, 502, "Bad Gateway", "text/plain", "not m3u8", 8);
+                } else {
+                    const std::string rewritten = HlsRewritePlaylist(body, out.final_url.empty() ? st->playlist_url : out.final_url);
+                    AppendUiLog("HLSWEB index ok status=" +
+                                std::to_string(out.status) + " bytes=" +
+                                std::to_string(body.size()) + " final=" +
+                                HlsShort(out.final_url, 120) +
+                                " no_proxy=" + (st->prefer_no_proxy.load() ? "1" : "0"));
+                    HlsSendResponse(c, 200, "OK", "application/vnd.apple.mpegurl",
+                                    rewritten.data(), rewritten.size());
+                }
+            }
+        } else if (path_only == "/p") {
+            std::string enc_u;
+            const size_t q = target.find('?');
+            if (q != std::string::npos) {
+                std::string qs = target.substr(q + 1);
+                size_t p = 0;
+                while (p < qs.size()) {
+                    size_t amp = qs.find('&', p);
+                    if (amp == std::string::npos) amp = qs.size();
+                    std::string kv = qs.substr(p, amp - p);
+                    if (kv.rfind("u=", 0) == 0) { enc_u = kv.substr(2); break; }
+                    p = amp + 1;
+                }
+            }
+            const std::string upstream = HlsUrlDecode(enc_u);
+            if (upstream.empty() || upstream.rfind("http", 0) != 0) {
+                HlsSendResponse(c, 400, "Bad Request", "text/plain", "bad url", 7);
+            } else {
+                HlsFetchOut out;
+                const bool got = HlsFetchUpstream(upstream, st, range, &out);
+                if (!got || out.status < 200 || out.status >= 300) {
+                    AppendUiLog("HLSWEB /p FAIL up=" + HlsShort(upstream, 110) +
+                                " got=" + (got ? "1" : "0") + " status=" +
+                                std::to_string(out.status) + " err=" + out.err);
+                    const DWORD code = out.status ? out.status : 502;
+                    HlsSendResponse(c, code, "Upstream Error", "text/plain", "upstream error", 13);
+                } else {
+                    const size_t head_n = out.body.size() < 256 ? out.body.size() : 256;
+                    const std::string head(
+                        reinterpret_cast<const char*>(out.body.data()), head_n);
+                    std::string extra;
+                    if (!out.content_range.empty())
+                        extra = "Content-Range: " + out.content_range + "\r\n";
+                    if (head.find("#EXTM3U") != std::string::npos) {
+                        AppendUiLog("HLSWEB /p playlist up=" + HlsShort(upstream, 90) +
+                                    " bytes=" + std::to_string(out.body.size()) +
+                                    " final=" + HlsShort(out.final_url, 100));
+                        std::string txt(out.body.begin(), out.body.end());
+                        const std::string rw = HlsRewritePlaylist(
+                            txt, out.final_url.empty() ? upstream : out.final_url);
+                        HlsSendResponse(c, 200, "OK", "application/vnd.apple.mpegurl", rw.data(), rw.size());
+                    } else {
+                        if (req_seq < 16)
+                            AppendUiLog("HLSWEB /p ok up=" + HlsShort(upstream, 80) +
+                                        " status=" + std::to_string(out.status) +
+                                        " bytes=" + std::to_string(out.body.size()) +
+                                        " ct=" + HlsShort(out.content_type, 30));
+                        std::string ct = out.content_type.empty() ? "application/octet-stream" : out.content_type;
+                        const size_t sc = ct.find(';');
+                        if (sc != std::string::npos) ct = ct.substr(0, sc);
+                        HlsSendResponse(c, out.status, "OK", ct,
+                                        out.body.data(), out.body.size(), extra);
+                    }
+                }
+            }
+        } else {
+            HlsSendResponse(c, 404, "Not Found", "text/plain", "404", 3);
+        }
+    } catch (...) {
+        HlsSendResponse(c, 500, "Internal Error", "text/plain", "err", 3);
+    }
+    shutdown(c, SD_SEND);
+    closesocket(c);
+}
+
+class HlsWebServer {
+public:
+    HlsWebServer() = default;
+    ~HlsWebServer() { Stop(); }
+    HlsWebServer(const HlsWebServer&) = delete;
+    HlsWebServer& operator=(const HlsWebServer&) = delete;
+
+    bool Start(const std::wstring& playlist_url, const std::map<std::string, std::string>& headers,
+               double start_sec, const std::filesystem::path& hls_js_path) {
+        try {
+            std::ifstream jf(hls_js_path, std::ios::binary);
+            if (!jf) return false;
+            std::string hlsjs((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+            if (hlsjs.size() < 100000) return false;
+
+            auto st = std::make_shared<HlsWebServerState>();
+            st->hls_js = std::move(hlsjs);
+            st->playlist_url = HlsWideToUtf8(playlist_url);
+            st->start_sec = start_sec > 0.0 ? start_sec : 0.0;
+            for (const auto& kv : headers) {
+                const std::string k = HlsLower(kv.first);
+                if (k == "user-agent") st->ua = kv.second;
+                else if (k == "referer") st->referer = kv.second;
+                else st->headers[kv.first] = kv.second;
+            }
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+            st->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (st->listener == INVALID_SOCKET) return false;
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (bind(st->listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                listen(st->listener, 64) != 0) {
+                closesocket(st->listener);
+                st->listener = INVALID_SOCKET;
+                return false;
+            }
+            sockaddr_in b{}; int bl = sizeof(b);
+            if (getsockname(st->listener, reinterpret_cast<sockaddr*>(&b), &bl) != 0) {
+                closesocket(st->listener);
+                st->listener = INVALID_SOCKET;
+                return false;
+            }
+            st->port = ntohs(b.sin_port);
+            state_ = st;
+            auto weak = std::weak_ptr<HlsWebServerState>(st);
+            accept_th_ = std::thread([weak]() {
+                for (;;) {
+                    auto s = weak.lock();
+                    if (!s || s->stop.load()) return;
+                    SOCKET listener_copy = s->listener;
+                    SOCKET c = accept(listener_copy, nullptr, nullptr);
+                    if (c == INVALID_SOCKET) {
+                        if (s->stop.load()) return;
+                        Sleep(20);
+                        continue;
+                    }
+                    std::thread(HlsWebServeClient, c, s).detach();
+                }
+            });
+            url_ = L"http://127.0.0.1:" + std::to_wstring(st->port) + L"/";
+            return true;
+        } catch (...) {
+            Stop();
+            return false;
+        }
+    }
+
+    const std::wstring& Url() const { return url_; }
+
+    void Stop() {
+        if (state_) {
+            state_->stop.store(true);
+            if (state_->listener != INVALID_SOCKET) {
+                shutdown(state_->listener, SD_BOTH);
+                closesocket(state_->listener);
+                state_->listener = INVALID_SOCKET;
+            }
+        }
+        if (accept_th_.joinable()) accept_th_.join();
+        state_.reset();
+    }
+
+private:
+    std::shared_ptr<HlsWebServerState> state_;
+    std::thread accept_th_;
+    std::wstring url_;
+};
+
 struct PlayerState {
     HWND hwnd{};
     HWND video_host{};
@@ -426,6 +1262,12 @@ struct PlayerState {
     double volume = 1.0;      // 本地音量镜像（后端接口没有 getter）
     int hover_id = 0;
     int pressed_id = 0;
+    // WebView2 页面回推的鼠标事件（mouse:down）投递出的 WM_LBUTTONDOWN：不调
+    // SetCapture。WebView2 按着鼠标时自带隐式捕获，会继续把 mousemove/up 回推
+    // 过来；父窗若抢走捕获，WebView2 会因丢失捕获补发 mouseup，同一次点击被
+    // 处理两次（按钮连点两下）。这两个标记只服务于这条转发路径。
+    bool web_mouse_down_pending = false;
+    bool mouse_from_web = false;
     bool dragging_progress = false;
     double drag_pos = 0.0;    // 拖动中的预览位置（秒）
     double drag_ratio = 0.0;  // 拖动比例（时长未知时只用来画滑块）
@@ -469,8 +1311,14 @@ struct PlayerState {
     DWORD ad_resync_tick = 0;          // 上次广告重同步时刻（限频）
     bool backend_clock_usable = false; // 是否观察到过合理增量
     DWORD last_backend_progress_tick = 0;
-    // 本地代理偶发断流时只自动重开一次，避免无限重试；换源/换集清零。
+    // 本地代理偶发断流：同源重试计数（不再只重开一次就换源）。
+    // error_retried 仍保留为「本次错误周期已重试过」的闸门（数据闸门兜底用）。
     bool error_retried = false;
+    int error_retry_count = 0;
+    // 当前线路累计原地重载次数：只在真正换源/换集时清零，避免「重载成功
+    // → READY 重置预算 → 再卡 → 无限重载但永不换源」。
+    int source_reload_count = 0;
+    DWORD last_recover_tick = 0;   // 上次原地重载时刻（防连续重建风暴）
     // 全屏自动隐藏控制条：WebView2 会吞掉 WM_MOUSEMOVE，不能只靠消息判断
     // 鼠标是否移动，定时器轮询屏幕光标坐标兜底。
     POINT last_cursor{};
@@ -490,6 +1338,9 @@ struct PlayerState {
     // 核心库只持有纯接口指针；web_mode 为真时不再画「播放失败」浮层。
     std::unique_ptr<VideoWebHost> web_host;
     bool web_mode = false;
+    bool hls_web_mode = false;          // HLS 走 WebView2+hls.js（MSE）而非本地拼接 TS 流
+    std::shared_ptr<HlsWebServer> hls_web;
+    DWORD last_hls_web_fatal = 0;
     // 「先隐藏嗅探、超时再显示」：网页线路兜底时先把 WebView2 挂在 0×0 区域，
     // 让页面脚本自己算出/请求到媒体直链（TTPMS 回推），命中就切原生播放；
     // 7 秒内没命中才把网页显示出来（用户仍能点页面播放器）。
@@ -591,6 +1442,12 @@ struct PlayerState {
     // 的兄弟子窗口（Z 序在上）才能浮在视频上（用户：「全屏下方有一条黑色的
     // 预留空间，进度条应该遮挡画面」）。
     HWND footer_overlay = nullptr;
+    // 选集面板：剧集太多时不能再用下拉菜单（会超出屏幕）。用一个可滚动的
+    // 子窗口面板覆盖在画面上，列表由系统 LISTBOX 提供滚动条。
+    HWND episode_panel = nullptr;
+    HWND episode_list = nullptr;
+    bool episode_panel_open = false;
+    int episode_panel_count = 0;   // 当前面板显示的集数（按当前线路过滤后）
     // overlay 首帧诊断：show 之后是否真的画出来（每轮 show 只记一次）。
     bool overlay_paint_logged = false;
     bool start_applied = false;
@@ -638,6 +1495,11 @@ struct PlayerState {
     bool controls_hidden = false;
     // 线路选择菜单是模态的，弹出期间不要让 2 秒计时把控制条藏掉。
     bool source_menu_open = false;
+    // 拖动锚点：WM_MOVING 每次按「起始窗口矩形 + 光标位移」重新算，
+    // 不能在上一次已吸附的矩形上继续吸附（会黏住拖不远）。
+    bool move_anchored = false;
+    RECT move_start_rect{};
+    POINT move_start_cursor{};
     DWORD last_input = 0;
     bool tracking_mouse = false;
     // 全屏静止时隐藏鼠标光标：ShowCursor 是全局计数器，用此状态位保护，
@@ -839,6 +1701,25 @@ void UpdateFooterOverlay(PlayerState* st) {
 // 当前显示位置（定义在本文件后部，同一匿名 namespace）。
 double CurrentPosition(const PlayerState* st);
 
+// 选集面板跟随窗口尺寸重新布局（定义必须早于 LayoutPlayer 的调用点）。
+void UpdateEpisodePanelLayout(PlayerState* st) {
+    if (!st || !st->episode_panel ||
+        !IsWindowVisible(st->episode_panel)) return;
+    RECT c{};
+    GetClientRect(st->hwnd, &c);
+    const int cw = static_cast<int>(c.right - c.left);
+    const int ch = static_cast<int>(c.bottom - c.top);
+    int w = std::min(cw - 80, 560);
+    int h = std::min(ch - 120, 620);
+    w = std::max(w, std::min(cw - 20, 320));
+    h = std::max(h, std::min(ch - 40, 220));
+    w = std::min(w, std::max(200, cw - 20));
+    h = std::min(h, std::max(160, ch - 40));
+    const int x = c.left + std::max(0, (cw - w) / 2);
+    const int y = c.top + std::max(0, (ch - h) / 2);
+    MoveWindow(st->episode_panel, x, y, w, h, TRUE);
+}
+
 void LayoutPlayer(PlayerState* st) {
     if (!st->hwnd) return;
     RECT c{};
@@ -941,6 +1822,8 @@ void LayoutPlayer(PlayerState* st) {
     }
     // 全屏控制条 overlay 跟随几何/显隐（盖在视频上；非全屏隐藏由父窗画）。
     UpdateFooterOverlay(st);
+    // 选集面板打开时跟随窗口尺寸重新居中，避免缩放/全屏后越界。
+    UpdateEpisodePanelLayout(st);
 }
 
 // 无法播放的视频源信息日志：<exe>\video\play_fail.log（UTF-8 追加）。
@@ -1106,6 +1989,167 @@ void SaveVideoWindowPlacement(HWND hwnd) {
     out << j.dump();
 }
 
+// ── 播放窗口磁吸（与主窗口/音乐窗同一套 10px 吸附）─────────────────────
+// 视频窗是独立的 WS_POPUP 顶层窗，标题栏走 HTCAPTION 默认拖动，不参与
+// PlayerWindow 的皮肤拖动组。这里在 WM_MOVING/WM_SIZING 里把窗口边缘吸附到
+// 工作区与其它 TTPlayer 窗口边缘，和主窗/音乐窗的手感保持一致。
+constexpr int kVideoSnapPx = 10;
+
+struct VideoSnapContext {
+    HWND self = nullptr;
+    RECT work{};
+    std::vector<LONG> xs;   // 其它窗口的 left/right
+    std::vector<LONG> ys;   // 其它窗口的 top/bottom
+};
+
+BOOL CALLBACK CollectVideoSnapTargets(HWND hwnd, LPARAM lp) {
+    auto* ctx = reinterpret_cast<VideoSnapContext*>(lp);
+    if (!ctx || !hwnd || hwnd == ctx->self || !IsWindowVisible(hwnd) ||
+        IsIconic(hwnd))
+        return TRUE;
+    wchar_t cls[128]{};
+    if (!GetClassNameW(hwnd, cls, 128)) return TRUE;
+    const bool tt_window =
+        !wcscmp(cls, L"TTPlayer_PlayerWnd") ||
+        !wcscmp(cls, L"TTPlayer_PlayListWnd") ||
+        !wcscmp(cls, L"TTPlayer_LyricWnd") ||
+        !wcscmp(cls, L"TTPlayer_EqualizerWnd") ||
+        !wcscmp(cls, L"TTPlayerMusicFreeBrowser") ||
+        !wcscmp(cls, L"TTPlayerVideoPlayerWnd");
+    if (!tt_window) return TRUE;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return TRUE;
+    ctx->xs.push_back(r.left);
+    ctx->xs.push_back(r.right);
+    ctx->ys.push_back(r.top);
+    ctx->ys.push_back(r.bottom);
+    return TRUE;
+}
+
+RECT VideoSnapWorkArea(HWND hwnd) {
+    RECT r{};
+    GetWindowRect(hwnd, &r);
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+    return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN)};
+}
+
+LONG VideoSnapEdge(LONG value, const std::vector<LONG>& targets) {
+    LONG best = 0;
+    int best_dist = kVideoSnapPx + 1;
+    for (const LONG target : targets) {
+        const int delta = static_cast<int>(target - value);
+        const int dist = std::abs(delta);
+        if (dist <= kVideoSnapPx && dist < best_dist) {
+            best = delta;
+            best_dist = dist;
+        }
+    }
+    return best;
+}
+
+// 拖动：四条边分别找最近的吸附目标，取位移最小的一个作为整窗平移量。
+void SnapVideoWindowMoving(HWND hwnd, RECT* rect) {
+    if (!hwnd || !rect) return;
+    VideoSnapContext ctx;
+    ctx.self = hwnd;
+    ctx.work = VideoSnapWorkArea(hwnd);
+    ctx.xs = {ctx.work.left, ctx.work.right};
+    ctx.ys = {ctx.work.top, ctx.work.bottom};
+    EnumWindows(CollectVideoSnapTargets, reinterpret_cast<LPARAM>(&ctx));
+
+    LONG best_dx = 0;
+    LONG best_dy = 0;
+    int best_x = kVideoSnapPx + 1;
+    int best_y = kVideoSnapPx + 1;
+    for (const LONG target : ctx.xs) {
+        for (const LONG edge : {rect->left, rect->right}) {
+            const int delta = static_cast<int>(target - edge);
+            const int dist = std::abs(delta);
+            if (dist <= kVideoSnapPx && dist < best_x) {
+                best_x = dist;
+                best_dx = delta;
+            }
+        }
+    }
+    for (const LONG target : ctx.ys) {
+        for (const LONG edge : {rect->top, rect->bottom}) {
+            const int delta = static_cast<int>(target - edge);
+            const int dist = std::abs(delta);
+            if (dist <= kVideoSnapPx && dist < best_y) {
+                best_y = dist;
+                best_dy = delta;
+            }
+        }
+    }
+    OffsetRect(rect, best_dx, best_dy);
+}
+
+// 缩放：只吸附正在拖的那条边（与主窗 FUN_004709A2 的行为一致）。
+void SnapVideoWindowSizing(HWND hwnd, RECT* rect, WPARAM edge) {
+    if (!hwnd || !rect) return;
+    VideoSnapContext ctx;
+    ctx.self = hwnd;
+    ctx.work = VideoSnapWorkArea(hwnd);
+    ctx.xs = {ctx.work.left, ctx.work.right};
+    ctx.ys = {ctx.work.top, ctx.work.bottom};
+    EnumWindows(CollectVideoSnapTargets, reinterpret_cast<LPARAM>(&ctx));
+
+    const int min_w = 320;
+    const int min_h = 180;
+    switch (edge) {
+        case WMSZ_LEFT:
+            if (rect->right - (rect->left + VideoSnapEdge(rect->left, ctx.xs)) >=
+                min_w)
+                rect->left += VideoSnapEdge(rect->left, ctx.xs);
+            break;
+        case WMSZ_RIGHT:
+            if ((rect->right + VideoSnapEdge(rect->right, ctx.xs)) - rect->left >=
+                min_w)
+                rect->right += VideoSnapEdge(rect->right, ctx.xs);
+            break;
+        case WMSZ_TOP:
+            if (rect->bottom - (rect->top + VideoSnapEdge(rect->top, ctx.ys)) >=
+                min_h)
+                rect->top += VideoSnapEdge(rect->top, ctx.ys);
+            break;
+        case WMSZ_BOTTOM:
+            if ((rect->bottom + VideoSnapEdge(rect->bottom, ctx.ys)) - rect->top >=
+                min_h)
+                rect->bottom += VideoSnapEdge(rect->bottom, ctx.ys);
+            break;
+        case WMSZ_TOPLEFT:
+            if (rect->right - (rect->left + VideoSnapEdge(rect->left, ctx.xs)) >= min_w)
+                rect->left += VideoSnapEdge(rect->left, ctx.xs);
+            if (rect->bottom - (rect->top + VideoSnapEdge(rect->top, ctx.ys)) >= min_h)
+                rect->top += VideoSnapEdge(rect->top, ctx.ys);
+            break;
+        case WMSZ_TOPRIGHT:
+            if ((rect->right + VideoSnapEdge(rect->right, ctx.xs)) - rect->left >= min_w)
+                rect->right += VideoSnapEdge(rect->right, ctx.xs);
+            if (rect->bottom - (rect->top + VideoSnapEdge(rect->top, ctx.ys)) >= min_h)
+                rect->top += VideoSnapEdge(rect->top, ctx.ys);
+            break;
+        case WMSZ_BOTTOMLEFT:
+            if (rect->right - (rect->left + VideoSnapEdge(rect->left, ctx.xs)) >= min_w)
+                rect->left += VideoSnapEdge(rect->left, ctx.xs);
+            if ((rect->bottom + VideoSnapEdge(rect->bottom, ctx.ys)) - rect->top >= min_h)
+                rect->bottom += VideoSnapEdge(rect->bottom, ctx.ys);
+            break;
+        case WMSZ_BOTTOMRIGHT:
+            if ((rect->right + VideoSnapEdge(rect->right, ctx.xs)) - rect->left >= min_w)
+                rect->right += VideoSnapEdge(rect->right, ctx.xs);
+            if ((rect->bottom + VideoSnapEdge(rect->bottom, ctx.ys)) - rect->top >= min_h)
+                rect->bottom += VideoSnapEdge(rect->bottom, ctx.ys);
+            break;
+        default:
+            break;
+    }
+}
+
 // 刷新「最后操作时间」并在隐藏时唤出控制条。
 // ★ 调用方必须是有意义的输入：明确点击/按键，或 WM_TIMER 轮询到真实光标位移。
 //   WM_MOUSEMOVE **不再无条件调用**：hide 时若改变渲染子窗口几何，Windows 会
@@ -1217,8 +2261,18 @@ bool NeedsRestartSeek(const PlayerState* st) {
 // 用 /s/<秒>/stream.ts 重开代理会话：ttp_v_hls.dll 按 #EXTINF 累加定位到
 // 目标时间所在分片，从该分片开始输出；MF 重新 Open 后画面本身就在目标处。
 // 这是无 Range / AES-128 HLS 唯一真正可拖动的方案（旧 Task 7）。
-bool RestartProxyAt(PlayerState* st, double target) {
+bool RestartProxyAt(PlayerState* st, double target, bool full_reset = false) {
     if (!st || !st->backend || !st->video_host) return false;
+    // ★ 2026-12-10 17:30：广告结束后声音回到正片、画面停在广告最后一帧。
+    //   普通 seek 只 Open 新 URL，MF 可能沿用旧渲染器的最后一帧；广告/恢复
+    //   这类「画面轨道已停、音频轨道还在」的场景必须 Close+隐藏宿主+重开，
+    //   强制重建视频输出面，否则音频继续走新时间轴而视频仍是旧帧。
+    if (full_reset) {
+        AppendUiLog("SEEK restart full-reset (close renderer) target=" +
+                    std::to_string(target));
+        st->backend->Close();
+        ShowWindow(st->video_host, SW_HIDE);
+    }
     const std::wstring tail = L"/stream.ts";
     std::wstring url = st->protocol_media_url;
     const std::size_t at = url.rfind(tail);
@@ -1237,6 +2291,7 @@ bool RestartProxyAt(PlayerState* st, double target) {
                     std::to_string(static_cast<int>(target)));
         return false;
     }
+    if (full_reset) ShowWindow(st->video_host, SW_SHOW);
     st->backend->Play();
     st->playing = true;
     st->user_paused = false;   // 重开/跳转即恢复播放（拖进度条后本该继续播）
@@ -1296,7 +2351,9 @@ bool RebuildRendererAt(PlayerState* st, double pos, int old_w, int old_h,
         // 本地代理流（HLS）：拖进度条同款——按起点重开会话，秒级续播。
         // ⚠ 这是「换源/恢复后从头开始」的关键：不带 /s/ 起点重开的流，
         //   MF 的 SetCurrentTime 在 chunked 流上无效，只能按起点重开。
-        return RestartProxyAt(st, pos);
+        // force（广告结束 / 卡住恢复）必须走 full-reset，彻底拆掉旧渲染器；
+        // 普通放大重建 / 用户拖动只 Open 新 URL 即可，避免多余闪烁。
+        return RestartProxyAt(st, pos, /*full_reset=*/force);
     }
     // 直链 / 本地文件：直接 Close+Open+Seek 续播。
     std::wstring url = st->protocol_media_url;
@@ -1372,11 +2429,26 @@ void AutoRecoverPlayback(PlayerState* st, const char* reason) {
         return;
     }
     const double pos = CurrentPosition(st);
-    if (st->recover_budget > 0 && !st->protocol_media_url.empty()) {
+    // ★ 2026-12-10：先在同一条线路上重开续播，只有多次重载仍失败才换源。
+    //   冷却避免 250ms 定时器把同一卡顿连续重开十几次（重建风暴）。
+    const DWORD now = GetTickCount();
+    if (st->last_recover_tick != 0 &&
+        now - st->last_recover_tick < kRecoverCooldownMs) {
+        AppendUiLog(std::string("RECOVER skip cooldown reason=") + reason);
+        return;
+    }
+    if (st->recover_budget > 0 &&
+        st->source_reload_count < kMaxSameSourceReloads &&
+        !st->protocol_media_url.empty()) {
         --st->recover_budget;
-        AppendUiLog(std::string("RECOVER ") + reason + " budget=" +
-                    std::to_string(st->recover_budget) + " pos=" +
-                    std::to_string(pos));
+        ++st->source_reload_count;
+        st->last_recover_tick = now;
+        char t[240];
+        std::snprintf(t, sizeof(t),
+                      "RECOVER %s budget=%d reload=%d/%d pos=%.1f",
+                      reason, st->recover_budget, st->source_reload_count,
+                      kMaxSameSourceReloads, pos);
+        AppendUiLog(t);
         st->buffering = false;
         // ★ 优先按当前源重新加载并**续播到当前位置**：旧实现只 Open 不 seek，
         //   chunked 代理流上 MF 的 SetCurrentTime 无效 → 从头开始（用户反馈）。
@@ -1384,7 +2456,7 @@ void AutoRecoverPlayback(PlayerState* st, const char* reason) {
         if (RebuildRendererAt(st, pos, 0, 0, 0, 0, /*force=*/true)) return;
         AppendUiLog(std::string("RECOVER rebuild FAILED reason=") + reason);
     }
-    // 预算耗尽 / 原地重开失败 → 请求自动换下一条线路（带时长校验基准）。
+    // 多次同源重载耗尽 / 原地重开失败 → 请求自动换下一条线路（带时长校验基准）。
     if (st->sources.size() > 1 && st->source_index >= 0 &&
         st->auto_source_tried + 1 < static_cast<int>(st->sources.size())) {
         AppendUiLog(std::string("RECOVER request switch reason=") + reason);
@@ -1468,8 +2540,10 @@ void StartSourceSpeedProbe(PlayerState* st) {
     const HWND hwnd = st->hwnd;
     AppendUiLog("SPEED probe start candidates=" + std::to_string(jobs.size()));
     std::thread([jobs, hwnd] {
+        std::vector<SourceSpeedResult>* results = nullptr;
+        try {
         Sleep(2000);   // 让首播缓冲先跑起来，别抢开局带宽
-        auto* results = new std::vector<SourceSpeedResult>();
+        results = new std::vector<SourceSpeedResult>();
         results->resize(jobs.size());
         // 2 线程并行分摊：既快又不过多抢占播放带宽。
         std::atomic<std::size_t> cursor{0};
@@ -1522,8 +2596,17 @@ void StartSourceSpeedProbe(PlayerState* st) {
         w1.join();
         w2.join();
         if (!PostMessageW(hwnd, WM_USER + 19, 0,
-                          reinterpret_cast<LPARAM>(results)))
+                          reinterpret_cast<LPARAM>(results))) {
             delete results;
+            results = nullptr;
+        }
+        } catch (const std::exception& e) {
+            AppendUiLog(std::string("EXC speed probe: ") + e.what());
+            delete results;
+        } catch (...) {
+            AppendUiLog("EXC speed probe: unknown");
+            delete results;
+        }
     }).detach();
 }
 
@@ -1580,6 +2663,16 @@ void AdvancePlayClock(PlayerState* st) {
     const DWORD now = GetTickCount();
     const double raw_now = st->backend ? st->backend->GetPosition() : 0.0;
     const bool raw_sane = std::isfinite(raw_now) && raw_now >= 0.0;
+
+    // ★ 2026-12-09：每拍把「真实显示位置」上报给协议插件。HLS 代理必须
+    //   用它区分「网络预读前沿」和「播放前沿」：缓存逐出只删真正播过的片，
+    //   缓冲统计从显示位置起算。否则 MF 预读把 served 冲到片尾后，会把正在
+    //   播的片误删（自愈死循环）+ pct=0（数据闸门冻结）→ 卡住/重建/换源。
+    //   节流到 250ms 一拍；报告失败在插件侧被吞掉，绝不影响 UI 线程。
+    if (st->proto_session && st->got_ready && !st->user_paused) {
+        VideoProtocolRegistry::ReportPlayPos(st->proto_session,
+                                             CurrentPosition(st));
+    }
 
     // ── 卡住诊断（2026-11-25 用户反馈「播放一会卡住、无缓冲提示、不继续」）──
     // 按后端原始位置判断：它不动 = 数据没在流。raw 恒 0 的 chunked 流不适用
@@ -1779,24 +2872,38 @@ void AdvancePlayClock(PlayerState* st) {
                 now - st->ad_resync_tick > 20000) {
                 st->ad_resync_tick = now;
                 const double ad_pos = CurrentPosition(st);
-                AppendUiLog("AD ended -> resync video pos=" +
+                AppendUiLog("AD ended -> soft refresh video pos=" +
                             std::to_string(ad_pos));
-                // 重建到当前位置：与「卡住重开」同路径，但不动恢复预算。
-                if (!RebuildRendererAt(st, ad_pos, 0, 0, 0, 0,
-                                       /*force=*/true)) {
-                    // 重建失败不能静默：否则画面停在广告最后一帧，也没人
-                    // 触发恢复。交给已有缓冲超时路径按预算重建/换源。
-                    AppendUiLog("AD ended resync FAILED -> buffering pos=" +
-                                std::to_string(ad_pos));
-                    st->buffering = true;
-                    st->buffering_tick = GetTickCount();
+                // ★ 2026-12-13「广告有时候播放两遍」：旧实现这里
+                //   RebuildRendererAt(force) 会 Close+Open 新连接；很多
+                //   HLS 源每次新连接都会重新插播一段 pre-roll 广告，于是
+                //   正片前又看一遍同一段广告。广告结束不能再重开会话，
+                //   改为轻量刷新渲染器：Pause+Play 让 MF 重新提交当前帧，
+                //   隐藏/显示渲染子窗口 + 重绘，强制换掉残留的广告画面。
+                //   若这样仍偶发画面冻结，再走用户手动暂停/拖动或缓冲
+                //   超时兜底，绝不为了换帧把广告重播一遍。
+                if (st->backend) {
+                    st->backend->Pause();
+                    st->backend->Play();
                 }
+                if (st->video_host) {
+                    ShowWindow(st->video_host, SW_HIDE);
+                    ShowWindow(st->video_host, SW_SHOW);
+                    InvalidateRect(st->video_host, nullptr, TRUE);
+                }
+                InvalidateRect(st->hwnd, nullptr, FALSE);
                 return;
             }
         }
     }
     st->last_backend_pos = raw_now;
     st->play_clock_tick = now;
+    // ★ 2026-12-10：持续记录「最后一次真实播放位置」作为自动换源续播基准。
+    //   错误/重建可能把 play_clock_base 重新锚定甚至清零，换源那一刻再读
+    //   即时位置并不可靠（真机换源后 pending=0 / pos=0，从头播放）。
+    if (st->got_ready && st->playing && !st->user_paused &&
+        st->play_clock_base > 3.0)
+        st->resume_pos = st->play_clock_base;
 }
 
 void SetPlayingNow(PlayerState* st, bool play) {
@@ -2136,7 +3243,7 @@ void SwitchSource(PlayerState* st);
 // 控制栏「切换源」弹出全部线路名供选择（定义在 ShowVideoPlayer 附近）。
 void ShowSourceMenu(PlayerState* st);
 // 控制栏「选集」弹出剧集列表（定义在 ShowVideoPlayer 附近）。
-void ShowEpisodeMenu(PlayerState* st);
+void ShowEpisodePanel(PlayerState* st);
 
 namespace {
 
@@ -2240,6 +3347,16 @@ bool TryStartWebFallback(PlayerState* st) {
                                     reinterpret_cast<LPARAM>(copy)))
                     delete copy;
             });
+        // 通用网页形态：页面顶层框架回推鼠标事件（TTPEV:mouse:...），宿主按
+        // 同一套自绘控制条逻辑处理单击暂停 / 双击全屏 / 控制条按钮。
+        st->web_host->SetEventCallback([host](const std::string& ev) {
+            if (!::IsWindow(host)) return;
+            char* copy = _strdup(ev.c_str());
+            if (!copy) return;
+            if (!::PostMessageW(host, WM_USER + 60, 0,
+                                reinterpret_cast<LPARAM>(copy)))
+                free(copy);
+        });
     }
     st->error_text.clear();
     // WebView2 接管画面后没有 MF 的 on_ready 回调：不清这些标志会让
@@ -2571,6 +3688,212 @@ bool EnsureFooterOverlayClass() {
     return registered;
 }
 
+// ── 选集面板：可滚动的列表，替代原来的下拉菜单 ─────────────────────────
+// 剧集很多时（真机 102 集、历史最多 400 集），TrackPopupMenu 会超出屏幕
+// 或只剩一小条可滚动区域。这里改成覆盖在画面上的子窗口 + 系统 LISTBOX：
+// 垂直滚动条天然支持任意集数，面板尺寸按窗口客户区限制，不会越界。
+constexpr wchar_t kEpisodePanelClass[] = L"TTVideoEpisodePanel";
+constexpr int kEpisodePanelListId = 1;
+
+void SwitchToEpisode(PlayerState* st, std::size_t index);
+void HideEpisodePanel(PlayerState* st);
+
+HBRUSH EpisodePanelListBrush() {
+    static HBRUSH brush = CreateSolidBrush(RGB(20, 24, 32));
+    return brush;
+}
+
+// 列表获得焦点后 Esc 消息先到 LISTBOX，不会到面板窗口；子类化转发关闭。
+LRESULT CALLBACK EpisodeListSubclassProc(HWND hwnd, UINT msg, WPARAM wp,
+                                         LPARAM lp, UINT_PTR id,
+                                         DWORD_PTR ref) {
+    (void)id;
+    auto* st = reinterpret_cast<PlayerState*>(ref);
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        if (st) HideEpisodePanel(st);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK EpisodePanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<PlayerState*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                              reinterpret_cast<LPARAM>(cs->lpCreateParams));
+            return TRUE;
+        }
+        case WM_CREATE: {
+            if (!st) return -1;
+            st->episode_panel = hwnd;
+            HWND list = CreateWindowExW(
+                0, L"LISTBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY |
+                    LBS_NOINTEGRALHEIGHT | WS_CLIPSIBLINGS | WS_BORDER,
+                16, 56, 10, 10, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEpisodePanelListId)),
+                GetModuleHandleW(nullptr), nullptr);
+            if (!list) return -1;
+            st->episode_list = list;
+            SendMessageW(list, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(PlayerSmallFont()), TRUE);
+            SetWindowSubclass(list, EpisodeListSubclassProc, 1,
+                              reinterpret_cast<DWORD_PTR>(st));
+            return 0;
+        }
+        case WM_SIZE: {
+            if (st && st->episode_list) {
+                RECT c{};
+                GetClientRect(hwnd, &c);
+                MoveWindow(st->episode_list, 16, 56,
+                           std::max(10, static_cast<int>(c.right) - 32),
+                           std::max(10, static_cast<int>(c.bottom) - 72), TRUE);
+            }
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT c{};
+            GetClientRect(hwnd, &c);
+            HBRUSH bg = CreateSolidBrush(RGB(20, 24, 32));
+            FillRect(dc, &c, bg);
+            DeleteObject(bg);
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(78, 92, 116));
+            HGDIOBJ old_pen = SelectObject(dc, pen);
+            HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            RoundRect(dc, 0, 0, c.right, c.bottom, 10, 10);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            DeleteObject(pen);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(238, 242, 250));
+            HGDIOBJ old_font = SelectObject(dc, PlayerTitleFont());
+            std::wstring title = L"选集（共 " +
+                std::to_wstring(st ? st->episode_panel_count : 0) + L" 集）";
+            RECT tr{16, 14, c.right - 16, 42};
+            DrawTextW(dc, title.c_str(), -1, &tr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(dc, PlayerSmallFont());
+            SetTextColor(dc, RGB(150, 160, 178));
+            RECT hr{16, 42, c.right - 16, 56};
+            DrawTextW(dc, L"滚轮 / 滚动条浏览 · 点击集数切换 · Esc 关闭", -1,
+                      &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                               DT_END_ELLIPSIS);
+            SelectObject(dc, old_font);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, RGB(232, 236, 244));
+            SetBkColor(dc, RGB(20, 24, 32));
+            return reinterpret_cast<LRESULT>(EpisodePanelListBrush());
+        }
+        case WM_COMMAND: {
+            if (st && st->episode_panel_open &&
+                LOWORD(wp) == kEpisodePanelListId &&
+                (HIWORD(wp) == LBN_SELCHANGE || HIWORD(wp) == LBN_DBLCLK)) {
+                HWND list = reinterpret_cast<HWND>(lp);
+                const int sel = static_cast<int>(
+                    SendMessageW(list, LB_GETCURSEL, 0, 0));
+                if (sel >= 0) {
+                    const LRESULT data =
+                        SendMessageW(list, LB_GETITEMDATA, sel, 0);
+                    if (data >= 0) {
+                        const std::size_t index =
+                            static_cast<std::size_t>(data);
+                        HideEpisodePanel(st);
+                        SwitchToEpisode(st, index);
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) {
+                HideEpisodePanel(st);
+                return 0;
+            }
+            break;
+        case WM_DESTROY:
+            if (st) {
+                if (st->episode_list && IsWindow(st->episode_list))
+                    st->episode_list = nullptr;   // 子窗口由系统一并销毁
+                if (st->episode_panel == hwnd) st->episode_panel = nullptr;
+                st->episode_panel_open = false;
+            }
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool EnsureEpisodePanelClass() {
+    static const bool registered = [] {
+        WNDCLASSW wc{};
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = EpisodePanelProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = kEpisodePanelClass;
+        return RegisterClassW(&wc) != 0 ||
+               GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }();
+    return registered;
+}
+
+bool EnsureEpisodePanel(PlayerState* st) {
+    if (!st || !st->hwnd) return false;
+    if (st->episode_panel && IsWindow(st->episode_panel)) return true;
+    if (!EnsureEpisodePanelClass()) return false;
+    HWND panel = CreateWindowExW(
+        0, kEpisodePanelClass, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10,
+        st->hwnd, nullptr, GetModuleHandleW(nullptr), st);
+    if (!panel) return false;
+    ShowWindow(panel, SW_HIDE);
+    return true;
+}
+
+void HideEpisodePanel(PlayerState* st) {
+    if (!st || !st->episode_panel) return;
+    ShowWindow(st->episode_panel, SW_HIDE);
+    st->episode_panel_open = false;
+    st->source_menu_open = false;
+    HWND focus = GetFocus();
+    if (focus && (focus == st->episode_list ||
+                  IsChild(st->episode_panel, focus)))
+        SetFocus(st->hwnd);
+    InvalidateRect(st->hwnd, nullptr, FALSE);
+}
+
+int EpisodeCurrentIndex(PlayerState* st) {
+    if (!st || st->episodes.empty()) return -1;
+    std::wstring playing_url;
+    if (st->source_index >= 0 &&
+        st->source_index < static_cast<int>(st->sources.size()))
+        playing_url = st->sources[static_cast<std::size_t>(st->source_index)].url;
+    for (std::size_t i = 0; i < st->episodes.size() && !playing_url.empty();
+         ++i) {
+        if (st->episodes[i].url == playing_url) return static_cast<int>(i);
+        for (const auto& source : st->episodes[i].sources) {
+            if (source.url == playing_url) return static_cast<int>(i);
+        }
+    }
+    if (st->current_ep >= 0 &&
+        st->current_ep < static_cast<int>(st->episodes.size()))
+        return st->current_ep;
+    return -1;
+}
+
         
 
 LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2628,12 +3951,206 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, 1, 250, nullptr);
             return 0;
         }
+        case WM_USER + 60: {  // 本地 hls.js 页 / 网页页 TTPEV 事件（_strdup UTF-8）
+            char* raw = reinterpret_cast<char*>(lp);
+            std::string ev = raw ? raw : "";
+            if (raw) free(raw);
+            if (!st || !st->web_mode) return 0;
+            if (ev.rfind("mouse:", 0) == 0) {
+                // 页面鼠标事件回推：mouse:<down|up|move>:<fx>:<fy>（fx/fy 为
+                // 相对 WebView2 视口 0..1 比例；WebView2 视口 = st->content）。
+                // WebView2 子窗口盖在画面上会吞掉父窗的鼠标消息，导致单击暂停
+                // / 双击全屏 / 全屏后底部控制条按钮全点不到（用户反馈）。这里
+                // 换算成父窗客户区坐标：
+                //  · down/up → PostMessage WM_LBUTTONDOWN/UP，复用父窗原有
+                //              HitTestId / 双击判定 / pressed_id 逻辑；
+                //  · move    → 直接更新 hover / 拖动预览，**不走 WM_MOUSEMOVE**：
+                //              那条路径会 TrackMouseEvent(TME_LEAVE)，而光标实际
+                //              停在 WebView2 子窗口上，父窗立刻收到 WM_MOUSELEAVE
+                //              把刚设的 hover_id 清 0——全屏后底部按钮「hover 没
+                //              反应」正是这个原因；
+                //  · leave   → 光标移出窗口，清 hover。
+                if (ev == "mouse:leave") {
+                    if (st->hover_id) {
+                        st->hover_id = 0;
+                        if (st->footer.bottom > st->footer.top)
+                            InvalidateRect(hwnd, &st->footer, FALSE);
+                        if (st->title.bottom > st->title.top)
+                            InvalidateRect(hwnd, &st->title, FALSE);
+                        if (st->footer_overlay &&
+                            IsWindowVisible(st->footer_overlay))
+                            InvalidateRect(st->footer_overlay, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                char kind[16] = {0};
+                double fx = 0.0, fy = 0.0;
+                if (std::sscanf(ev.c_str() + 6, "%15[^:]:%lf:%lf", kind, &fx, &fy) == 3) {
+                    if (fx < 0.0) fx = 0.0;
+                    if (fx > 1.0) fx = 1.0;
+                    if (fy < 0.0) fy = 0.0;
+                    if (fy > 1.0) fy = 1.0;
+                    const RECT& c = st->content;
+                    if (c.right > c.left && c.bottom > c.top) {
+                        const int x = c.left + static_cast<int>(fx * (c.right - c.left) + 0.5);
+                        const int y = c.top + static_cast<int>(fy * (c.bottom - c.top) + 0.5);
+                        const LPARAM lp2 = MAKELPARAM(static_cast<short>(x), static_cast<short>(y));
+                        if (std::strcmp(kind, "down") == 0) {
+                            st->web_mouse_down_pending = true;
+                            PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp2);
+                        } else if (std::strcmp(kind, "up") == 0) {
+                            PostMessageW(hwnd, WM_LBUTTONUP, 0, lp2);
+                        } else if (std::strcmp(kind, "move") == 0) {
+                            POINT p{x, y};
+                            if (st->dragging_progress) {
+                                UpdateDragPos(st, p, !NeedsRestartSeek(st));
+                            } else if (st->dragging_volume) {
+                                UpdateVolume(st, p);
+                            } else {
+                                const int id = HitTestId(st, p);
+                                if (id != st->hover_id) {
+                                    st->hover_id = id;
+                                    if (st->footer.bottom > st->footer.top)
+                                        InvalidateRect(hwnd, &st->footer, FALSE);
+                                    if (st->title.bottom > st->title.top)
+                                        InvalidateRect(hwnd, &st->title, FALSE);
+                                    if (st->footer_overlay &&
+                                        IsWindowVisible(st->footer_overlay))
+                                        InvalidateRect(st->footer_overlay, nullptr, FALSE);
+                                }
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            if (!st->hls_web_mode) return 0;
+            if (ev != "waiting")
+                AppendUiLog("HLSWEB ev " + HlsShort(ev, 140));
+            if (ev == "playing") {
+                st->buffering = false;
+                st->playing = true;
+                st->switching_hint = false;
+                st->switch_expect_dur = 0.0;
+                st->auto_source_tried = 0;
+                st->error_retry_count = 0;
+                st->source_reload_count = 0;
+                st->last_hls_web_fatal = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (ev == "waiting") {
+                if (!st->user_paused) {
+                    if (!st->buffering) st->buffering_tick = GetTickCount();
+                    st->buffering = true;
+                    // 不在这里把 buffer_percent 清成 -1：WM_USER+14 会按页面回推的
+                    // buffered_end 持续算「前方已缓冲秒数 → 百分比」。
+                    if (st->buffer_percent < 0) st->buffer_percent = 0;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            } else if (ev == "paused") {
+                st->buffering = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (ev.rfind("fatal:", 0) == 0) {
+                AppendUiLog("HLSWEB fatal " + ev + " pos=" + std::to_string(CurrentPosition(st)));
+                std::string cur_u = (st->source_index >= 0 &&
+                                     st->source_index < static_cast<int>(st->sources.size()))
+                    ? core::WideToUtf8(st->sources[st->source_index].url) : std::string();
+                AppendPlayFailLog(
+                    "类型: HLS(hls.js) 线路播放失败\n影片/集名: " +
+                    core::WideToUtf8(st->title_text) + "\n当前线路: " +
+                    core::WideToUtf8(st->line_label) + "\n当前地址: " + cur_u +
+                    "\n失败原因: " + ev + "\n");
+                st->buffering = false;
+                st->switching_hint = false;
+                const double expect = st->switch_expect_dur > 0.0 ? st->switch_expect_dur : EffectiveDuration(st);
+                const DWORD nowt = GetTickCount();
+                if (st->sources.size() > 1 && st->auto_source_tried + 1 < static_cast<int>(st->sources.size()) &&
+                    (st->last_hls_web_fatal == 0 || nowt - st->last_hls_web_fatal >= 8000)) {
+                    const int next = PickNextSource(st, expect);
+                    if (next >= 0 && next != st->source_index) {
+                        st->last_hls_web_fatal = nowt;
+                        ++st->auto_source_tried;
+                        st->switch_expect_dur = expect;
+                        st->switch_manual = false;
+                        st->switching_hint = true;
+                        AppendUiLog("HLSWEB auto next line #" + std::to_string(next + 1));
+                        OpenSourceAt(st, next);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
+                if (st->hls_web) { st->hls_web->Stop(); st->hls_web.reset(); }
+                st->web_host.reset();
+                st->hls_web_mode = false;
+                st->web_mode = false;
+                st->playing = false;
+                st->error_text = L"这条 HLS 线路多次重试仍无法播放，请点标题栏「切换源」换一条线路。";
+                LayoutPlayer(st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_USER + 14: {  // 网页 <video> 状态回推：lp = new VideoWebState
             auto* state = reinterpret_cast<VideoWebState*>(lp);
             if (state) {
                 if (st && st->web_mode) {
                     st->web_state = *state;
                     st->playing = st->web_state.playing;
+                    // 网页 / hls.js 播放的「已缓冲到哪」：页面把 <video>.buffered
+                    // 末端随 TTPVS 回推，这里换算成进度条浅色缓冲段 +「正在缓冲
+                    // n%」浮层。旧实现只有原生协议代理 poll_buffering 一个数据源，
+                    // WebView2 引擎下 buffer_percent 永远 -1、buffer_end_sec 永远 0
+                    // —— 表现就是「看不到缓冲加载进度」（其实分片一直在拉）。
+                    if (st->web_state.has_video) {
+                        const double wpos = st->web_state.position;
+                        const double wbe = st->web_state.buffered_end;
+                        if (wbe > 0.0) {
+                            // 与原生路径同规则：缓冲条只进不退；位置越过末端
+                            //（seek/换集/重建）才重新起算。
+                            if (wpos > st->buffer_end_sec + 1.0)
+                                st->buffer_end_sec = std::max(wbe, wpos);
+                            else if (wbe > st->buffer_end_sec)
+                                st->buffer_end_sec = wbe;
+                        } else if (wpos > st->buffer_end_sec + 1.0) {
+                            st->buffer_end_sec = wpos;
+                        }
+                        const double ahead = st->buffer_end_sec - wpos;
+                        if (ahead > 0.05) {
+                            int pct = static_cast<int>(ahead / 15.0 * 100.0 + 0.5);
+                            st->buffer_percent = pct > 100 ? 100 : pct;
+                        } else if (st->buffering) {
+                            st->buffer_percent = 0;
+                        } else {
+                            st->buffer_percent = -1;
+                        }
+                    }
+                    if (st->hls_web_mode) {
+                        static DWORD last_hls_state_log = 0;
+                        const DWORD nows = GetTickCount();
+                        if (nows - last_hls_state_log >= 2000) {
+                            last_hls_state_log = nows;
+                            char sb[200];
+                            std::snprintf(sb, sizeof(sb),
+                                          "HLSWEB state pos=%.2f dur=%.2f playing=%d has=%d buf=%d end=%.2f pct=%d",
+                                          st->web_state.position, st->web_state.duration,
+                                          st->web_state.playing ? 1 : 0,
+                                          st->web_state.has_video ? 1 : 0,
+                                          st->buffering ? 1 : 0,
+                                          st->buffer_end_sec, st->buffer_percent);
+                            AppendUiLog(sb);
+                        }
+                        if (st->playing && !st->user_paused && st->web_state.position > 3.0)
+                            st->resume_pos = st->web_state.position;
+                        // 缓冲态只由页面 playing / waiting 事件驱动（WM_USER+60）：
+                        // hls.js 调 play() 后 v.paused 立刻变 false，但首帧还没出来，
+                        // 不能按 paused 提前清掉缓冲浮层。
+                        if (st->buffering && st->playing &&
+                            st->web_state.position > 0.5) {
+                            st->buffering = false;
+                            st->switching_hint = false;
+                            st->auto_source_tried = 0;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    }
                     if (st->footer.right > st->footer.left)
                         InvalidateRect(hwnd, &st->footer, FALSE);
                 }
@@ -2646,7 +4163,7 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!sniffed) return 0;
             const std::string media = *sniffed;
             delete sniffed;
-            if (!st || !st->web_mode || media.empty()) return 0;
+            if (!st || !st->web_mode || media.empty() || st->hls_web_mode) return 0;
             AppendUiLog("SNIFF media=" + RedactUrl(media).substr(0, 160));
             // 拿到真实直链：把网页线路换成这条直链，走原生播放链
             //（OpenSourceAt 内部会拆网页宿主、恢复原生控制条、重新解析/HLS 代理）。
@@ -2893,7 +4410,8 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st && st->hls_shared) st->hls_shared->cancel = true;
             if (st) CloseProtocolSession(st);   // 协议插件会话（VPClose 内部 join）
             if (st && st->backend) st->backend->Close();
-            if (st) { st->web_host.reset(); st->web_mode = false; }
+            if (st && st->hls_web) { st->hls_web->Stop(); st->hls_web.reset(); }
+            if (st) { st->hls_web_mode = false; st->web_host.reset(); st->web_mode = false; }
             if (st) { delete st; g_player = nullptr; }
             return 0;
         case WM_USER + 1:  // on_ready：有画面了
@@ -2925,7 +4443,11 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 core::WideToUtf8(st->line_label));
                 }
                 // 出画面 = 本条线路可用：恢复预算重置、缓冲状态清零。
-                st->recover_budget = 2;
+                // ★ 2026-12-10：预算 4 次 + 单线路累计重载上限 4 次：
+                //   同一线路先反复按当前位置重开，仍不行才自动换源。
+                st->recover_budget = kMaxSameSourceReloads;
+                st->error_retry_count = 0;
+                st->error_retried = false;
                 st->buffering = false;
                 st->stall_rounds = 0;
                 st->switching_hint = false;   // 换线完成（或本来就没换）
@@ -3166,9 +4688,13 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 //   Range 请求，代理前沿冲突（真机 hls_fail.log 里 index=0
                 //   自愈 5 次后放弃），画面停住、进度从 0 空跑。现在优先
                 //   带 /s/<pos>/<tick>/ 起点重开，保留用户当前位置。
-                //   error_retried 在换源/换集时清零，不会无限重试。
-                if (!st->error_retried && !st->web_mode &&
+                //   ★ 2026-12-10：从「只重试一次」改为最多 kMaxErrorRetries
+                //   次同源重建，全部失败才允许自动换源；每次都带 /s/<pos>/。
+                //   error_retried 在换源/换集/READY 时清零，不会无限重试。
+                if (st->error_retry_count < kMaxErrorRetries &&
+                    !st->web_mode &&
                     NeedsRestartSeek(st) && st->backend && st->video_host) {
+                    ++st->error_retry_count;
                     st->error_retried = true;
                     if (lp) {
                         st->error_text = core::Utf8ToWide(
@@ -3184,8 +4710,9 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         retried = RestartProxyAt(st, failed_pos);
                         char t[160];
                         std::snprintf(t, sizeof(t),
-                                      "ERROR auto-retry at %.1f %s (once)",
-                                      failed_pos, retried ? "OK" : "FAILED");
+                                      "ERROR auto-retry #%d at %.1f %s",
+                                      st->error_retry_count, failed_pos,
+                                      retried ? "OK" : "FAILED");
                         AppendUiLog(t);
                     } else {
                         // 位置还在片头（<1s）：不带起点的原始 URL 与 /s/0
@@ -3195,9 +4722,14 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                        st->video_host, st->protocol_media_url,
                                        {}) != 0);
                         st->opened_ok = retried;
-                        if (retried)
-                            AppendUiLog("ERROR auto-retry original proxy "
-                                        "url (at head, once)");
+                        if (retried) {
+                            char h[160];
+                            std::snprintf(h, sizeof(h),
+                                          "ERROR auto-retry #%d original "
+                                          "proxy url (at head)",
+                                          st->error_retry_count);
+                            AppendUiLog(h);
+                        }
                     }
                     if (retried) {
                         st->backend->Play();
@@ -3267,9 +4799,10 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // 同集还有其它线路时，解码/网络错误也自动换下一条：这类错误
                 // 同样常是本条线路的问题（直播看板分片 404、CDN 丢包），
                 // 以前只提示错误、要用户手动点「切换源」。
-                // 只在「这一条从没出过画面」或「重开一次后仍失败」时换，
+                // 只在「这一条从没出过画面」或「多次同源重建仍失败」时换，
                 // 避免把偶发的解码抖动当成线路故障。
-                if (!st->web_mode && (!st->got_ready || st->error_retried) &&
+                if (!st->web_mode && (!st->got_ready ||
+                    st->error_retry_count >= kMaxErrorRetries) &&
                     st->sources.size() > 1 && st->source_index >= 0 &&
                     st->auto_source_tried + 1 <
                         static_cast<int>(st->sources.size())) {
@@ -3304,7 +4837,44 @@ LRESULT CALLBACK VideoPlayerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_ENTERSIZEMOVE:
+            if (st) {
+                GetWindowRect(hwnd, &st->move_start_rect);
+                GetCursorPos(&st->move_start_cursor);
+                st->move_anchored = true;
+            }
+            break;
+        case WM_MOVING: {
+            // 拖动标题栏时把窗口边缘吸附到工作区 / 其它 TTPlayer 窗口边缘。
+            // 全屏态不允许拖动吸附（全屏由 ToggleFullscreen 管）。
+            if (st && !st->window_fullscreen && !IsZoomed(hwnd) && lp) {
+                RECT* proposed = reinterpret_cast<RECT*>(lp);
+                if (st->move_anchored) {
+                    // ★ 2026-12-20：必须用「拖动起点矩形 + 光标总位移」重算，
+                    //   不能在上一次已吸附的 proposed 上继续吸附。否则每帧只
+                    //   移动 1px 又被 10px 阈值拉回，窗口会一直黏在吸附边，
+                    //   拖很远也脱离不了（用户反馈）。
+                    POINT cur{};
+                    GetCursorPos(&cur);
+                    RECT r = st->move_start_rect;
+                    OffsetRect(&r, cur.x - st->move_start_cursor.x,
+                               cur.y - st->move_start_cursor.y);
+                    SnapVideoWindowMoving(hwnd, &r);
+                    *proposed = r;
+                } else {
+                    SnapVideoWindowMoving(hwnd, proposed);
+                }
+            }
+            return TRUE;
+        }
+        case WM_SIZING: {
+            // 拖边框缩放时吸附正在拖的那条边（与主窗/音乐窗手感一致）。
+            if (st && !st->window_fullscreen && lp)
+                SnapVideoWindowSizing(hwnd, reinterpret_cast<RECT*>(lp), wp);
+            return TRUE;
+        }
         case WM_EXITSIZEMOVE:
+            if (st) st->move_anchored = false;
             // 拖动/缩放结束就落盘：即使进程随后被强杀，下次仍回到这个位置。
             SaveVideoWindowPlacement(hwnd);
             break;
@@ -3810,6 +5380,15 @@ case WM_PAINT: {
         case WM_LBUTTONDOWN: {
             if (!st) break;
             TouchInput(st);
+            // 选集面板打开时，点在面板外（面板是子窗口，能落到父窗的都在面板外）
+            // 只收起面板，不再触发暂停/全屏等画面点击。
+            if (st->episode_panel_open) {
+                HideEpisodePanel(st);
+                return 0;
+            }
+            const bool from_web = st->web_mouse_down_pending;
+            st->web_mouse_down_pending = false;
+            st->mouse_from_web = from_web;
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             const int id = HitTestId(st, p);
             {
@@ -3830,20 +5409,20 @@ case WM_PAINT: {
                 SetFocus(hwnd);
                 st->dragging_progress = true;
                 st->last_drag_seek = 0;   // 保证按下这一次一定发出 Seek
-                SetCapture(hwnd);
+                if (!from_web) SetCapture(hwnd);
                 // 代理流要重开会话，按下时只更新预览，松手才真正跳一次。
                 UpdateDragPos(st, p, !NeedsRestartSeek(st));
                 break;
             }
             if (id == 6) {
                 st->dragging_volume = true;
-                SetCapture(hwnd);
+                if (!from_web) SetCapture(hwnd);
                 UpdateVolume(st, p);
                 break;
             }
             if (id) {
                 st->pressed_id = id;
-                SetCapture(hwnd);
+                if (!from_web) SetCapture(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 break;
             }
@@ -3867,6 +5446,7 @@ case WM_PAINT: {
         }
         case WM_LBUTTONUP: {
             if (!st) break;
+            st->mouse_from_web = false;
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (st->dragging_progress) {
                 st->dragging_progress = false;
@@ -3899,7 +5479,7 @@ case WM_PAINT: {
             if (id == 1 && PtInRect(&st->close_btn, p)) DestroyWindow(hwnd);
             else if (id == 4 && PtInRect(&st->fs_btn, p)) ToggleFullscreen(st);
             else if (id == 7 && PtInRect(&st->source_btn, p)) ShowSourceMenu(st);
-            else if (id == 8 && PtInRect(&st->episode_btn, p)) ShowEpisodeMenu(st);
+            else if (id == 8 && PtInRect(&st->episode_btn, p)) ShowEpisodePanel(st);
             else if (id == 2 && PtInRect(&st->play_btn, p)) {
                 SetPlayingNow(st, !IsPlayingNow(st));
             } else if (id == 3 && PtInRect(&st->vol_btn, p)) {
@@ -4174,13 +5754,18 @@ case WM_PAINT: {
                         if (pct == 0) {
                             if (++st->ahead_empty_ticks >= 20) {   // 5s
                                 st->ahead_empty_ticks = 0;
-                                st->switching_hint = true;
+                                // ★ 2026-12-10：缓冲暂时见底不等于线路坏了。
+                                //   旧实现 5s 就直接换源（用户：「不应该上来
+                                //   就切换源，应在原有源重新加载，多次不行
+                                //   再换」）。先走统一恢复：按当前位置重开
+                                //   同一线路；预算耗尽后 AutoRecover 自己会
+                                //   投递换源请求。
                                 AppendUiLog(
-                                    "PREDICT ahead-empty 5s -> preemptive "
-                                    "switch pos=" +
+                                    "PREDICT ahead-empty 5s -> reload same "
+                                    "source pos=" +
                                     std::to_string(CurrentPosition(st)));
-                                QueueAutoSwitch(st, hwnd,
-                                                "predict-ahead-empty");
+                                AutoRecoverPlayback(st,
+                                                    "predict-ahead-empty");
                                 InvalidateRect(hwnd, nullptr, FALSE);
                             }
                         } else if (pct > 0) {
@@ -4203,6 +5788,42 @@ case WM_PAINT: {
                                 std::to_string(CurrentPosition(st)));
                     st->buffering = false;
                     AutoRecoverPlayback(st, "buffer-timeout");
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                // ── HLS WebView2+hls.js 起播超时（25s 仍在缓冲且页面没报致命
+                //    错误，例如脚本异常/资源卡住）→ 自动换下一条线路，避免永远
+                //    停在「正在缓冲」。
+                if (st->hls_web_mode && st->buffering && !st->user_paused &&
+                    GetTickCount() - st->buffering_tick > 30000) {
+                    AppendUiLog("HLSWEB stall 30s pos=" +
+                                std::to_string(CurrentPosition(st)));
+                    st->buffering = false;
+                    st->switching_hint = false;
+                    const double expect =
+                        st->switch_expect_dur > 0.0 ? st->switch_expect_dur
+                                                    : EffectiveDuration(st);
+                    const int next = PickNextSource(st, expect);
+                    if (st->sources.size() > 1 && next >= 0 &&
+                        next != st->source_index &&
+                        st->auto_source_tried + 1 <
+                            static_cast<int>(st->sources.size())) {
+                        ++st->auto_source_tried;
+                        st->switch_expect_dur = expect;
+                        st->switch_manual = false;
+                        st->switching_hint = true;
+                        AppendUiLog("HLSWEB auto next line #" +
+                                    std::to_string(next + 1));
+                        OpenSourceAt(st, next);
+                    } else {
+                        if (st->hls_web) { st->hls_web->Stop(); st->hls_web.reset(); }
+                        st->web_host.reset();
+                        st->hls_web_mode = false;
+                        st->web_mode = false;
+                        st->playing = false;
+                        st->error_text =
+                            L"这条 HLS 线路加载超时，请点标题栏「切换源」换一条线路。";
+                        LayoutPlayer(st);
+                    }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 // ── 自动换源时长校验（用户要求「切换的源时间总长要跟当前
@@ -4552,7 +6173,18 @@ void StartHlsConcat(PlayerState* st, const VideoPlayerSource& src) {
     const HWND hwnd = st->hwnd;
     std::thread([shared = st->hls_shared, hwnd, src,
                  headers = st->open_headers]() {
-        HlsWorkerProc(shared, hwnd, src.url, headers);
+        try {
+            HlsWorkerProc(shared, hwnd, src.url, headers);
+        } catch (const std::exception& e) {
+            AppendUiLog(std::string("EXC hls concat: ") + e.what());
+            PostMessageW(hwnd, WM_USER + 4, 0,
+                         reinterpret_cast<LPARAM>(_strdup(
+                             ("HLS 拼接异常: " + std::string(e.what())).c_str())));
+        } catch (...) {
+            AppendUiLog("EXC hls concat: unknown");
+            PostMessageW(hwnd, WM_USER + 4, 0,
+                         reinterpret_cast<LPARAM>(_strdup("HLS 拼接异常")));
+        }
     }).detach();
     InvalidateRect(st->hwnd, nullptr, FALSE);
 }
@@ -4588,7 +6220,14 @@ void CloseProtocolSessionDetached(ProtocolSession*& session, const char* tag) {
     AppendUiLog(std::string("PROTO close detached (") + (tag ? tag : "temp") +
                 ") session=" + std::to_string(reinterpret_cast<uintptr_t>(doomed)));
     std::thread([doomed]() mutable {
-        VideoProtocolRegistry::Close(doomed);
+        // Close 内部已逐层 catch；这里再兜一层，保证线程绝不 terminate。
+        try {
+            VideoProtocolRegistry::Close(doomed);
+        } catch (const std::exception& e) {
+            AppendUiLog(std::string("EXC protocol close: ") + e.what());
+        } catch (...) {
+            AppendUiLog("EXC protocol close: unknown");
+        }
     }).detach();
 }
 
@@ -4693,6 +6332,7 @@ bool StartProtocolPlayback(PlayerState* st, ProtocolSession* session,
     st->protocol_media_url = media_url;
     ResetPlayClock(st, 0.0);
     st->error_retried = false;
+    st->error_retry_count = 0;
     st->opened_ok = st->backend &&
                     st->backend->Open(st->video_host, media_url, {});
     AppendUiLog("PLAYBACK protocol open ok=" +
@@ -4723,6 +6363,7 @@ bool StartProtocolPlayback(PlayerState* st, ProtocolSession* session,
     std::weak_ptr<ProtoCancel> weak = st->proto_cancel;
     const HWND hwnd = st->hwnd;
     std::thread([weak, hwnd, session]() {
+      try {
         bool session_released_to_ui = false;
         for (;;) {
             Sleep(250);
@@ -4761,6 +6402,21 @@ bool StartProtocolPlayback(PlayerState* st, ProtocolSession* session,
         }
         ProtocolSession* doomed = session;
         VideoProtocolRegistry::Close(doomed);
+      } catch (const std::exception& e) {
+        AppendUiLog(std::string("EXC protocol monitor: ") + e.what());
+        // 异常时也要把会话收掉，不能把播放器留在「卡住」状态。
+        ProtocolSession* doomed = session;
+        VideoProtocolRegistry::Close(doomed);
+        PostMessageW(hwnd, WM_USER + 9, 0,
+                     reinterpret_cast<LPARAM>(_strdup(
+                         ("协议监控异常: " + std::string(e.what())).c_str())));
+      } catch (...) {
+        AppendUiLog("EXC protocol monitor: unknown");
+        ProtocolSession* doomed = session;
+        VideoProtocolRegistry::Close(doomed);
+        PostMessageW(hwnd, WM_USER + 9, 0,
+                     reinterpret_cast<LPARAM>(_strdup("协议监控异常")));
+      }
     }).detach();
     InvalidateRect(st->hwnd, nullptr, FALSE);
     return true;
@@ -4822,66 +6478,8 @@ void ShowSourceMenu(PlayerState* st) {
 // 控制栏「选集」：列出整部剧的集数，选中后**在同一个播放窗内**切集。
 // 以前切换到新一集只能回音乐窗的「剧集」再点一次；电影只有切换源，剧集
 // 在播放窗里没有任何换集入口。
-void ShowEpisodeMenu(PlayerState* st) {
-    if (!st || !st->hwnd || st->episodes.size() < 2) return;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    // 菜单过长时 Windows 会滚动；这里再限 400 条，避免极端剧集把菜单撑爆。
-    const std::size_t limit = std::min<std::size_t>(st->episodes.size(), 400);
-    // 当前正在播的集：按「当前源地址 == 集地址」精确匹配（换源后地址可能变化，
-    // 只有真正同一集才该打勾，不能简单用下标兜底）。
-    int current_episode = -1;
-    {
-        std::wstring playing_url;
-        if (st->source_index >= 0 &&
-            st->source_index < static_cast<int>(st->sources.size()))
-            playing_url = st->sources[static_cast<std::size_t>(st->source_index)].url;
-        // 一集可能有多个线路地址：当前播的地址命中任意一条都算这一集
-        // （否则在「切换源」换过线之后，选集菜单会丢掉勾选）。
-        for (std::size_t i = 0; i < limit && !playing_url.empty(); ++i) {
-            if (st->episodes[i].url == playing_url) {
-                current_episode = static_cast<int>(i);
-                break;
-            }
-            for (const auto& source : st->episodes[i].sources) {
-                if (source.url == playing_url) {
-                    current_episode = static_cast<int>(i);
-                    break;
-                }
-            }
-            if (current_episode >= 0) break;
-        }
-        // 地址被清洗/解析改写过时按记录的下标兜底。
-        if (current_episode < 0 && st->current_ep >= 0 &&
-            st->current_ep < static_cast<int>(limit))
-            current_episode = st->current_ep;
-    }
-    for (std::size_t i = 0; i < limit; ++i) {
-        std::wstring label = st->episodes[i].title.empty()
-                                 ? L"第 " + std::to_wstring(i + 1) + L" 集"
-                                 : st->episodes[i].title;
-        if (label.size() > 48) label = label.substr(0, 47) + L"…";
-        UINT flags = MF_STRING | MF_ENABLED;
-        // 与「切换源」菜单同款：当前播放的集前面打勾。
-        if (static_cast<int>(i) == current_episode) flags |= MF_CHECKED;
-        AppendMenuW(menu, flags, static_cast<UINT_PTR>(i + 1), label.c_str());
-    }
-    POINT pt{st->episode_btn.left, st->episode_btn.top};
-    ClientToScreen(st->hwnd, &pt);
-    TouchInput(st);
-    AppendUiLog("EPISODE menu items=" + std::to_string(limit) + " checked=" +
-                std::to_string(current_episode) + " first=" +
-                core::WideToUtf8(st->episodes.front().title));
-    // 复用「菜单打开」标志：菜单期间控制条不自动隐藏（与切换源一致）。
-    st->source_menu_open = true;
-    const int cmd = static_cast<int>(TrackPopupMenu(
-        menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-        pt.x, pt.y, 0, st->hwnd, nullptr));
-    st->source_menu_open = false;
-    DestroyMenu(menu);
-    if (cmd <= 0) return;
-    const std::size_t index = static_cast<std::size_t>(cmd - 1);
-    if (index >= st->episodes.size()) return;
+void SwitchToEpisode(PlayerState* st, std::size_t index) {
+    if (!st || index >= st->episodes.size()) return;
     // 拷贝一份：ShowVideoPlayer 复用同一窗口时会整体覆盖 st->episodes。
     const VideoPlayerEpisode ep = st->episodes[index];
     if (ep.url.empty()) return;
@@ -4896,6 +6494,89 @@ void ShowEpisodeMenu(PlayerState* st) {
     // 换集后进度从 0 开始：立即落盘，避免历史里仍是上一集的位置。
     if (!history_id.empty())
         UpdateVideoHistoryProgress(history_id, static_cast<int>(index), 0, 0);
+}
+
+void ShowEpisodePanel(PlayerState* st) {
+    if (!st || !st->hwnd || st->episodes.size() < 2) return;
+    // 再点一次「选集」= 收起（与切换源菜单的交互一致）。
+    if (st->episode_panel_open) {
+        HideEpisodePanel(st);
+        return;
+    }
+    if (!EnsureEpisodePanel(st) || !st->episode_list) {
+        AppendUiLog("EPISODE panel create FAIL");
+        return;
+    }
+    HWND list = st->episode_list;
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    const int current = EpisodeCurrentIndex(st);
+    // ★ 2026-12-20：只显示当前线路（源）的集数，并按播放地址去重。历史里
+    //   可能存了多线路铺平的 episodes（同一集出现多次），播放页选集面板
+    //   必须像音乐窗右侧一样按当前线路过滤，不能把所有线路都罗列出来。
+    std::vector<std::size_t> visible;
+    std::vector<std::wstring> seen;
+    const std::wstring cur_line = st->line_label;
+    auto append_visible = [&](bool filter_line) {
+        for (std::size_t i = 0; i < st->episodes.size(); ++i) {
+            const auto& ep = st->episodes[i];
+            if (ep.url.empty()) continue;
+            if (filter_line && !cur_line.empty() && !ep.line.empty() &&
+                ep.line != cur_line)
+                continue;
+            const std::wstring key = ep.url.empty() ? ep.title : ep.url;
+            bool dup = false;
+            for (const auto& k : seen) {
+                if (k == key) { dup = true; break; }
+            }
+            if (dup) continue;
+            seen.push_back(key);
+            visible.push_back(i);
+        }
+    };
+    append_visible(true);
+    if (visible.empty()) {
+        seen.clear();
+        append_visible(false);
+    }
+    int current_row = -1;
+    for (std::size_t r = 0; r < visible.size(); ++r) {
+        const std::size_t i = visible[r];
+        if (static_cast<int>(i) == current) current_row = static_cast<int>(r);
+        std::wstring label = st->episodes[i].title.empty()
+                                 ? L"第 " + std::to_wstring(r + 1) + L" 集"
+                                 : st->episodes[i].title;
+        if (label.size() > 80) label = label.substr(0, 79) + L"…";
+        const LRESULT row =
+            SendMessageW(list, LB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(label.c_str()));
+        if (row >= 0)
+            SendMessageW(list, LB_SETITEMDATA, static_cast<WPARAM>(row),
+                         static_cast<LPARAM>(i));
+    }
+    st->episode_panel_count = static_cast<int>(visible.size());
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    if (current_row >= 0) {
+        SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(current_row), 0);
+        const int top = std::max(0, current_row - 4);
+        SendMessageW(list, LB_SETTOPINDEX, static_cast<WPARAM>(top), 0);
+    }
+    TouchInput(st);
+    // 填充/设置当前项期间 open=false，避免 LB_SETCURSEL 的通知被当成
+    // 用户点击而立即切集。
+    st->episode_panel_open = true;
+    st->source_menu_open = true;   // 面板打开期间控制条不自动隐藏
+    ShowWindow(st->episode_panel, SW_SHOW);
+    UpdateEpisodePanelLayout(st);   // 先显示再量尺寸（内部会跳过隐藏窗口）
+    SetWindowPos(st->episode_panel, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetFocus(list);
+    AppendUiLog("EPISODE panel items=" + std::to_string(visible.size()) +
+                " checked=" + std::to_string(current_row) + " line=" +
+                core::WideToUtf8(cur_line) + " first=" +
+                (st->episodes.empty() ? std::string()
+                                      : core::WideToUtf8(st->episodes.front().title)));
+    InvalidateRect(st->hwnd, nullptr, FALSE);
 }
 
 namespace {
@@ -4979,10 +6660,13 @@ void OpenSourceAt(PlayerState* st, int index) {
     //   现在：先在当前源正常播过（start_applied）时用即时位置刷新基准；
     //   随后只要 resume_pos 有效就写入 pending（不再依赖 start_applied）。
     if (index != st->source_index) {
-        if (st->start_applied) {
-            const double pos = CurrentPosition(st);
-            if (pos > 3.0) st->resume_pos = pos;   // 正常播放中：刷新基准
-        }
+        const double pos = CurrentPosition(st);
+        // ★ 2026-12-10 从头播放根因：旧实现只在 start_applied（历史续播）
+        //   时刷新基准，而从 0 正常播到中途的用户 start_applied 永远是
+        //   false → resume_pos=0 → 自动换源从片头开始（真机 15:25 现场）。
+        //   只要当前源出过画面且位置 >3s，即时位置就是续播基准；错误后
+        //   时钟被重锚定时还有 AdvancePlayClock 持续维护的 resume_pos 兜底。
+        if (st->got_ready && pos > 3.0) st->resume_pos = pos;
         if (st->resume_pos > 3.0) {                // 连续换源：沿用已存基准
             st->pending_start_ms =
                 static_cast<int>(st->resume_pos * 1000.0);
@@ -4995,6 +6679,8 @@ void OpenSourceAt(PlayerState* st, int index) {
     }
     st->source_index = index;
     // 换线路 / 重新打开源：先拆掉上一条线路的网页宿主，否则旧网页会盖在新源上。
+    if (st->hls_web) { st->hls_web->Stop(); st->hls_web.reset(); }
+    st->hls_web_mode = false;
     st->web_host.reset();
     st->web_resolve_hidden = false;
     const bool was_web = st->web_mode;
@@ -5060,6 +6746,9 @@ void OpenSourceAt(PlayerState* st, int index) {
     st->protocol_media_url.clear();
     ResetPlayClock(st, 0.0);
     st->error_retried = false;
+    st->error_retry_count = 0;      // 新线路：重新给几次同源重试机会
+    st->source_reload_count = 0;    // 新线路：重载预算重新计算
+    st->last_recover_tick = 0;
     st->video_w = 0;          // 换集/换线路：重新探测显示比例，别套用上一部片
     st->video_h = 0;
     // HLS：独立探测一次总时长（协议插件 / 直连都不会走拼接线程的时长回传）。
@@ -5114,6 +6803,76 @@ void OpenSourceAt(PlayerState* st, int index) {
         }).detach();
         InvalidateRect(st->hwnd, nullptr, FALSE);
         return;
+    }
+
+    // ---- HLS 优先走 WebView2 + hls.js 引擎（TVBox 同架构：MSE 直接解码远端 m3u8，
+    //      根治本地 chunked 拼接流假 EOF、重开 seek、时钟漂移、缓存逐出循环）。
+    //      环境变量 TTPLAYER_HLS_WEB=0 可强制切回原生 HLS 插件；引擎不可用时自动回退。----
+    if (LooksLikeHlsUrl(src.url) &&
+        src.url.find(L"127.0.0.1") == std::wstring::npos &&
+        src.url.find(L"localhost") == std::wstring::npos) {
+        bool hls_web_allowed = true;
+        wchar_t envbuf[16]{};
+        const DWORD elen = GetEnvironmentVariableW(L"TTPLAYER_HLS_WEB", envbuf, 16);
+        if (elen > 0 && elen < 16 && wcscmp(envbuf, L"0") == 0) hls_web_allowed = false;
+        if (hls_web_allowed) {
+            double start_sec = 0.0;
+            if (!st->start_applied && st->pending_start_ms > 0) {
+                start_sec = st->pending_start_ms / 1000.0;
+                st->start_applied = true;
+                st->pending_start_ms = 0;
+            }
+            const VideoWebHostFactory factory = GetVideoWebHostFactory();
+            wchar_t exep[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exep, MAX_PATH);
+            const std::filesystem::path hlsjs_path =
+                std::filesystem::path(exep).parent_path() / L"video" / L"protocols" / L"hls.min.js";
+            auto server = std::make_shared<HlsWebServer>();
+            if (factory && server->Start(src.url, st->open_headers, start_sec, hlsjs_path)) {
+                st->web_host = factory(st->hwnd, st->content, server->Url());
+                if (st->web_host) {
+                    st->hls_web = server;
+                    st->hls_web_mode = true;
+                    st->web_mode = true;
+                    st->web_state = VideoWebState{};
+                    st->got_ready = true;
+                    st->playing = true;
+                    st->user_paused = false;
+                    st->buffering = true;
+                    st->buffering_tick = GetTickCount();
+                    st->buffer_percent = -1;
+                    st->resolving = false;
+                    st->hls_running = false;
+                    st->web_resolve_hidden = false;
+                    const HWND host = st->hwnd;
+                    st->web_host->SetFullscreenCallback([host](bool on) {
+                        PostMessageW(host, WM_USER + 12, on ? 1 : 0, 0);
+                    });
+                    st->web_host->SetStateCallback([host](const VideoWebState& s2) {
+                        if (!::IsWindow(host)) return;
+                        auto* copy = new VideoWebState(s2);
+                        if (!::PostMessageW(host, WM_USER + 14, 0, reinterpret_cast<LPARAM>(copy)))
+                            delete copy;
+                    });
+                    st->web_host->SetEventCallback([host](const std::string& ev) {
+                        if (!::IsWindow(host)) return;
+                        char* copy = _strdup(ev.c_str());
+                        if (!copy) return;
+                        if (!::PostMessageW(host, WM_USER + 60, 0, reinterpret_cast<LPARAM>(copy)))
+                            free(copy);
+                    });
+                    LayoutPlayer(st);
+                    st->web_host->Resize(st->content);
+                    AppendUiLog("MODE hls_web=1 (WebView2 + hls.js) start=" +
+                                std::to_string(static_cast<int>(start_sec)) +
+                                " url=" + RedactUrl(core::WideToUtf8(src.url)).substr(0, 160));
+                    InvalidateRect(st->hwnd, nullptr, FALSE);
+                    return;
+                }
+            }
+            server->Stop();
+            AppendUiLog("HLSWEB fallback to native (WebView2 or hls.min.js unavailable)");
+        }
     }
 
     // ---- 通用协议路由：所有 URL 先问 AddIn\ttp_v_*.dll ----
@@ -5249,13 +7008,19 @@ void OpenSourceAt(PlayerState* st, int index) {
                 const HWND hwnd = st->hwnd;
                 // 兜底线程：8 秒内既没出画面也没报错 → 主动回退到拼接路径。
                 std::thread([weak, hwnd]() {
-                    const auto deadline = GetTickCount() + 8500;
-                    while (GetTickCount() < deadline) {
-                        if (!weak.lock()) return;
-                        Sleep(200);
+                    try {
+                        const auto deadline = GetTickCount() + 8500;
+                        while (GetTickCount() < deadline) {
+                            if (!weak.lock()) return;
+                            Sleep(200);
+                        }
+                        if (auto s = weak.lock())
+                            PostMessageW(hwnd, WM_USER + 8, 0, 0);
+                    } catch (const std::exception& e) {
+                        AppendUiLog(std::string("EXC hls wait: ") + e.what());
+                    } catch (...) {
+                        AppendUiLog("EXC hls wait: unknown");
                     }
-                    if (auto s = weak.lock())
-                        PostMessageW(hwnd, WM_USER + 8, 0, 0);
                 }).detach();
                 InvalidateRect(st->hwnd, nullptr, FALSE);
                 return;
@@ -5399,6 +7164,9 @@ void ShowVideoPlayer(HWND owner, const std::wstring& url, const std::wstring& ti
         st->speed_probe_started = false;
         // 新片：进度基准与换线提示一并清掉。
         st->resume_pos = 0.0;
+        st->error_retry_count = 0;
+        st->source_reload_count = 0;
+        st->last_recover_tick = 0;
         st->switching_hint = false;
         st->last_history_save = GetTickCount();
         st->title_text = L"千千静听 · " +

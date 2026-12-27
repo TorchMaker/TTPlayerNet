@@ -17,6 +17,9 @@ struct VideoWebState {
   double duration = 0.0;   // duration（秒，未知为 0）
   bool playing = false;    // !paused
   bool has_video = false;  // 页面里是否已找到 video 元素
+  // 已缓冲末端（秒，<video>.buffered 最后一个区间的 end）。页面播放器没有
+  // 原生协议代理的 poll_buffering，进度条浅色缓冲段与「正在缓冲 n%」都靠它。
+  double buffered_end = 0.0;
 };
 
 class VideoWebHost {
@@ -49,6 +52,11 @@ class VideoWebHost {
   virtual void SetVolume(double volume) { (void)volume; }
   virtual void SetMuted(bool muted) { (void)muted; }
   virtual void SetStateCallback(std::function<void(const VideoWebState&)> fn) {
+    (void)fn;
+  }
+  // 页面自定义事件（hls.js 播放器页的 TTPEV: 消息：playing / waiting /
+  // fatal:<detail> 等）。默认空实现，追加在虚表末尾保持旧调用方 ABI 兼容。
+  virtual void SetEventCallback(std::function<void(const std::string&)> fn) {
     (void)fn;
   }
 };

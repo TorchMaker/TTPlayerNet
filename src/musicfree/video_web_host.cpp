@@ -530,11 +530,59 @@ const wchar_t* kPlayerControlScript = LR"TTPJS(
       if (!v) { window.chrome.webview.postMessage('TTPVS:0:0:0:0'); return; }
       var d = (isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
       var p = (isFinite(v.currentTime) && v.currentTime > 0) ? v.currentTime : 0;
+      var be = 0;
+      try {
+        if (v.buffered && v.buffered.length > 0)
+          be = v.buffered.end(v.buffered.length - 1);
+      } catch (e2) {}
+      if (!isFinite(be) || be < 0) be = 0;
       window.chrome.webview.postMessage('TTPVS:' + p.toFixed(2) + ':' +
-          d.toFixed(2) + ':' + (v.paused ? '0' : '1') + ':1');
+          d.toFixed(2) + ':' + (v.paused ? '0' : '1') + ':1:' + be.toFixed(2));
     } catch (e) {}
   }
   window.__ttpVideo = function () { return findVideo(document, 0); };
+  // WebView2 子窗口会吞掉父窗的鼠标消息（单击暂停 / 双击全屏 / 全屏后自绘
+  // 控制条按钮点不到）。仅顶层框架把鼠标事件按视口 0..1 比例回推给宿主：
+  // TTPEV:mouse:<down|up|move>:<fx>:<fy>，由宿主换算成客户区坐标复用自绘
+  // 控制条的命中逻辑。子 iframe 坐标基准不可靠，不转发。
+  try {
+    if (window.top === window) {
+      var ttpFwdMouse = function (type, e) {
+        try {
+          var w = window.innerWidth || 1, h = window.innerHeight || 1;
+          var fx = Math.max(0, Math.min(1, e.clientX / w));
+          var fy = Math.max(0, Math.min(1, e.clientY / h));
+          if (window.chrome && window.chrome.webview)
+            window.chrome.webview.postMessage('TTPEV:mouse:' + type + ':' +
+                fx.toFixed(5) + ':' + fy.toFixed(5));
+        } catch (err) {}
+      };
+      document.addEventListener('mousedown', function (e) {
+        if (e.button === 0) ttpFwdMouse('down', e);
+      }, true);
+      document.addEventListener('mouseup', function (e) {
+        if (e.button === 0) ttpFwdMouse('up', e);
+      }, true);
+      var ttpLastMove = 0;
+      document.addEventListener('mousemove', function (e) {
+        var now = Date.now();
+        if (now - ttpLastMove < 40) return;
+        ttpLastMove = now;
+        ttpFwdMouse('move', e);
+      }, true);
+      // 光标移出视口（relatedTarget 为空）：通知宿主清掉 hover 高亮。
+      var ttpFwdLeave = function () {
+        try {
+          if (window.chrome && window.chrome.webview)
+            window.chrome.webview.postMessage('TTPEV:mouse:leave');
+        } catch (err) {}
+      };
+      document.addEventListener('mouseout', function (e) {
+        if (!e.relatedTarget && !e.toElement) ttpFwdLeave();
+      }, true);
+      window.addEventListener('blur', ttpFwdLeave, false);
+    }
+  } catch (e) {}
   // 宿主 → 页面：用 WebMessage 广播而不是 ExecuteScript，这样脚本也注入了
   // 的跨域 iframe 能收到命令，视频放在子框架里时自绘进度条照样能拖。
   function apply(cmd) {
@@ -615,6 +663,7 @@ struct Impl : std::enable_shared_from_this<Impl> {
     std::function<void(const std::string&)> sniff_cb;
     bool sniff_sent = false;   // 只回推第一条媒体地址，避免连续切源
     std::function<void(const ttplayer::video::VideoWebState&)> state_cb;
+    std::function<void(const std::string&)> event_cb;
     // AddScriptToExecuteOnDocumentCreated 也会注入同源/跨域子 iframe。没有
     // <video> 的框架同样每 250ms 回推 has_video=0，若不屏蔽会把主框架报的
     // 真实进度/时长刷成 0（表现为进度条一直在跳动、拖不动）。
@@ -627,7 +676,7 @@ struct Impl : std::enable_shared_from_this<Impl> {
     void Close();
     void OnEnvironment(HRESULT hr, ICoreWebView2Environment* e);
     void OnController(HRESULT hr, ICoreWebView2Controller* c);
-    void OnNavigationDone(bool success);
+    void OnNavigationDone(bool success, int web_error = 0, unsigned long long http_code = 0);
     void OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args);
     void PostCommand(const std::wstring& json);
     void RunScript(const std::wstring& js);
@@ -681,6 +730,7 @@ void Impl::Close() {
             msg_evt = nullptr;
         }
         state_cb = nullptr;
+        event_cb = nullptr;
         fullscreen_cb = nullptr;
         if (core) {
             core->Release();
@@ -791,8 +841,24 @@ void Impl::OnController(HRESULT hr, ICoreWebView2Controller* c) {
     nav_evt = new ComNavEvt(
         [self](ICoreWebView2NavigationCompletedEventArgs* a) {
             BOOL ok = FALSE;
-            if (a) a->get_IsSuccess(&ok);
-            self->OnNavigationDone(ok == TRUE);
+            int westerr = 0;
+            unsigned long long httpcode = 0;
+            if (a) {
+                a->get_IsSuccess(&ok);
+                COREWEBVIEW2_WEB_ERROR_STATUS es =
+                    COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                if (SUCCEEDED(a->get_WebErrorStatus(&es)))
+                    westerr = static_cast<int>(es);
+                ICoreWebView2NavigationCompletedEventArgs2* a2 = nullptr;
+                if (SUCCEEDED(a->QueryInterface(
+                        IID_PPV_ARGS(&a2))) && a2) {
+                    int code = 0;
+                    if (SUCCEEDED(a2->get_HttpStatusCode(&code)))
+                        httpcode = static_cast<unsigned long long>(code);
+                    a2->Release();
+                }
+            }
+            self->OnNavigationDone(ok == TRUE, westerr, httpcode);
         });
     if (FAILED(core->add_NavigationCompleted(nav_evt, &tok_nav))) {
         nav_evt->Release();
@@ -844,11 +910,15 @@ void Impl::OnController(HRESULT hr, ICoreWebView2Controller* c) {
     AppendVideoHostLog("开始加载网页线路：" + WideToUtf8(url));
 }
 
-void Impl::OnNavigationDone(bool success) {
+void Impl::OnNavigationDone(bool success, int web_error,
+                            unsigned long long http_code) {
     if (destroying.load(std::memory_order_acquire)) return;
     if (state.load(std::memory_order_acquire) != kCreating) return;
     if (!success) {
-        Fail("网页导航未成功（网络或站点拒绝加载）");
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), " (webError=%d http=%llu)",
+                      web_error, http_code);
+        Fail("网页导航未成功（网络或站点拒绝加载）" + std::string(detail));
         return;
     }
     state.store(kReady, std::memory_order_release);
@@ -860,6 +930,19 @@ void Impl::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
     LPWSTR raw = nullptr;
     if (FAILED(args->get_WebMessageAsJson(&raw)) || !raw) return;
     const std::wstring text(raw);
+    // 本地 hls.js 播放页自定义事件（TTPEV:<payload>）：原样回传给宿主播放器。
+    if (const std::size_t ep = text.find(L"TTPEV:"); ep != std::wstring::npos) {
+        std::wstring p = text.substr(ep + 6);
+        while (!p.empty() && (p.back() == L'"' || p.back() == L'\r' ||
+                              p.back() == L'\n' || p.back() == L' '))
+            p.pop_back();
+        while (!p.empty() && p.front() == L'"') p.erase(p.begin());
+        CoTaskMemFree(raw);
+        if (!p.empty() && event_cb) {
+            try { event_cb(WideToUtf8(p)); } catch (...) {}
+        }
+        return;
+    }
     CoTaskMemFree(raw);
     // 直链嗅探回推：注入脚本发 'TTPMS:<url>'，get_WebMessageAsJson 会包成
     // JSON 字符串（两侧引号、`/` 可能被转义）。只认第一条，之后忽略。
@@ -894,7 +977,7 @@ void Impl::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
     if (at == std::wstring::npos) return;
     std::vector<std::wstring> parts;
     std::size_t start = at + prefix.size();
-    for (int k = 0; k < 4 && start <= text.size(); ++k) {
+    for (int k = 0; k < 5 && start <= text.size(); ++k) {
         const std::size_t end = text.find(L':', start);
         const std::size_t stop = end == std::wstring::npos ? text.size() : end;
         parts.push_back(text.substr(start, stop - start));
@@ -908,6 +991,15 @@ void Impl::OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
         s.duration = std::stod(parts[1]);
         s.playing = std::stoi(parts[2]) != 0;
         s.has_video = std::stoi(parts[3]) != 0;
+        if (parts.size() >= 5) {
+            try {
+                s.buffered_end = std::stod(parts[4]);
+            } catch (...) {
+                s.buffered_end = 0.0;
+            }
+            if (!std::isfinite(s.buffered_end) || s.buffered_end < 0.0)
+                s.buffered_end = 0.0;
+        }
         if (!std::isfinite(s.position) || s.position < 0.0) s.position = 0.0;
         if (!std::isfinite(s.duration) || s.duration < 0.0) s.duration = 0.0;
         const DWORD now = GetTickCount();
@@ -1028,6 +1120,11 @@ public:
     void SetStateCallback(
         std::function<void(const ttplayer::video::VideoWebState&)> fn) override {
         if (impl_) impl_->state_cb = std::move(fn);
+    }
+
+    void SetEventCallback(
+        std::function<void(const std::string&)> fn) override {
+        if (impl_) impl_->event_cb = std::move(fn);
     }
 
 private:

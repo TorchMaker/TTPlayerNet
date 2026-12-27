@@ -313,6 +313,16 @@ FileInfoRecord ReadFileInfoRecord(
     record.file_name = track.path.wstring();
     record.song_source = LooksLikeNetworkPath(record.file_name)
         ? strings.network_song : strings.local_song;
+    // 视频列表行：属性页「文件名」应显示当前集的实际外部播放链接，
+    // 而不是内部伪协议 ttplayer-video://site|detail（用户反馈：那个不是
+    // 可找回信息的链接）。path 仍保留伪协议用于列表识别/双击打开。
+    if (record.file_name.rfind(L"ttplayer-video://", 0) == 0) {
+        const std::wstring url = TrackMetadataValue(track, "ttvideo.url");
+        if (!url.empty()) {
+            record.file_name = url;
+            record.song_source = strings.network_song;
+        }
+    }
     record.tags[0] = SafeWide(track.title);
     record.tags[1] = SafeWide(track.artist);
     record.tags[2] = SafeWide(track.album);

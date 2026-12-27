@@ -52,6 +52,9 @@ public:
     // -1 = 会话无效 / 直播 / 协议 DLL 不支持（旧插件未填 poll_served_pos）。
     // 宿主用它校正 seek 后 MF 回退到关键帧造成的进度偏差。
     static double PollServedPos(ProtocolSession* s);
+    // 上报宿主真实显示位置（秒）给协议插件，用于播放前沿与预读前沿解耦。
+    // 插件未填 report_play_pos（旧 DLL）时是空操作。
+    static void ReportPlayPos(ProtocolSession* s, double play_pos_sec);
 
 private:
     VideoProtocolRegistry() = default;

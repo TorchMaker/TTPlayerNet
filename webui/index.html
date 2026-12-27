@@ -100,6 +100,11 @@
         <div class="split-right">
           <!-- 右栏常驻剧集/选集：视频搜索结果在左栏，点结果后剧集在此展开 -->
           <h2 id="video-list-title" class="sec-title">剧集</h2>
+          <!-- 线路（源）下拉：只显示当前线路的选集；源多时不铺开占高度 -->
+          <div id="episode-lines" class="episode-lines" hidden>
+            <label class="episode-line-label" for="episode-line-select">线路</label>
+            <select id="episode-line-select" class="episode-line-select"></select>
+          </div>
           <div id="episode-list" class="episode-list">
             <!-- 选集/视频条目由 app.js 填充：
             <button class="episode" type="button" data-ep="1">第 1 集</button> -->

@@ -65,6 +65,14 @@ TTPLAYER_VIDEO_API bool FindVideoHistory(const std::wstring& id,
 // 诊断日志：写 <exe>\video\history.log（线程安全，不抛异常）。
 TTPLAYER_VIDEO_API void VideoHistoryLog(const std::string& message);
 
+// 启动后台刷新：按每条历史的 site + detail_id 重新取详情，合并最新选集
+// （新更新的剧集），保留当前集/进度/updated_at。完成后向 notify 投递
+// kVideoHistoryRefreshedMessage（wParam = 有更新的条数）。
+// 供主窗口「视频」栏目在启动时调用；网络失败只记日志，不影响已有数据。
+// 必须在后台线程调用（内部是同步网络请求），返回有更新的条数。
+inline constexpr UINT kVideoHistoryRefreshedMessage = WM_APP + 0x51B;
+TTPLAYER_VIDEO_API int RefreshVideoHistoryFromSites(HWND notify);
+
 // 从历史打开播放窗（主窗口播放列表「视频」栏目双击时调用）。
 // 优先用保存的解析结果直接播；选集/地址缺失时按 site + detail_id + 片名
 // 重新走一遍详情解析（重新解析），成功则回写历史。返回 false 表示找不到

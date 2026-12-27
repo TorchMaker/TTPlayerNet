@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <cwctype>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -824,6 +825,9 @@ std::wstring RecordVideoHistory(
     VideoHistoryLog("RECORD id=" + core::WideToUtf8(id) + " title=" + title +
                     " site=" + site_key + " detail=" + detail_id + " eps=" +
                     std::to_string(episodes.size()) + " line=" + line);
+    // 播放后立即刷新主窗口「视频」列表，不要等用户切换栏目才出现。
+    if (HWND main = FindWindowW(L"TTPlayer_PlayerWnd", nullptr))
+        PostMessageW(main, ttplayer::video::kVideoHistoryRefreshedMessage, 1, 0);
     return id;
 }
 
@@ -887,6 +891,38 @@ std::string OpenVideoPlayerNow(
 //
 // 选集地址补全（站点 play_url 前缀）与跨线路 sources 打包的口径完全对齐
 // kMsgVideoDetailReady（L5742-5776）：页面拿到的 url 即可直接回传 video.open。
+// 集名归一：全角转半角、去空白、小写、数字去前导零（第01集 == 第1集）。
+std::string NormalizeEpName(std::string s) {
+    const std::wstring w = core::Utf8ToWide(s);
+    std::wstring out;
+    out.reserve(w.size());
+    for (wchar_t ch : w) {
+        if (ch >= 0xFF01 && ch <= 0xFF5E) ch = static_cast<wchar_t>(ch - 0xFEE0);
+        if (ch == 0x3000 || ch == L' ' || ch == L'\t' || ch == L'\r' ||
+            ch == L'\n')
+            continue;
+        if (ch < 0x80) ch = static_cast<wchar_t>(towlower(ch));
+        out.push_back(ch);
+    }
+    // 数字段去前导零
+    std::wstring norm;
+    for (size_t i = 0; i < out.size();) {
+        if (out[i] >= L'0' && out[i] <= L'9') {
+            size_t j = i;
+            while (j < out.size() && out[j] >= L'0' && out[j] <= L'9') ++j;
+            std::wstring digits = out.substr(i, j - i);
+            size_t k = 0;
+            while (k + 1 < digits.size() && digits[k] == L'0') ++k;
+            norm += digits.substr(k);
+            i = j;
+        } else {
+            norm.push_back(out[i]);
+            ++i;
+        }
+    }
+    return core::WideToUtf8(norm);
+}
+
 json DetailToJson(const ttplayer::video::VideoDetail& detail,
                   const ttplayer::video::VideoSite& site) {
     json result;
@@ -914,11 +950,31 @@ json DetailToJson(const ttplayer::video::VideoDetail& detail,
             if (!ep.flag.empty()) e["flag"] = ep.flag;
             else if (!line.name.empty()) e["flag"] = line.name;
             // 同一集在其它线路的地址（切源按钮数据）：必须含当前线路。
+            // ★ 按归一化集名对齐，不能按下标硬拼：不同站点线路的集数/排序
+            //   经常不同（缺集、倒序、番外前置），下标错位会把别的集当成本集
+            //   切源。只有两线路集数完全一致时才允许按下标兜底。
+            const std::string want_ep = NormalizeEpName(ep.name);
             json arr = json::array();
             for (std::size_t li2 = 0; li2 < detail.lines.size(); ++li2) {
                 const auto& ln2 = detail.lines[li2];
-                if (ei >= ln2.episodes.size()) continue;
-                std::string u = ln2.episodes[ei].url;
+                const ttplayer::video::VideoEpisode* pick = nullptr;
+                if (li2 == li) {
+                    pick = &ep;
+                } else {
+                    if (!want_ep.empty()) {
+                        for (const auto& cand : ln2.episodes) {
+                            if (NormalizeEpName(cand.name) == want_ep) {
+                                pick = &cand;
+                                break;
+                            }
+                        }
+                    }
+                    if (!pick && ln2.episodes.size() == line.episodes.size() &&
+                        ei < ln2.episodes.size())
+                        pick = &ln2.episodes[ei];
+                }
+                if (!pick || pick->url.empty()) continue;
+                std::string u = pick->url;
                 if (!site.play_url.empty() && u.find("://") == std::string::npos)
                     u = site.play_url + u;
                 arr.push_back(json{{"url", u}, {"name", ln2.name}});
@@ -1033,6 +1089,146 @@ std::string TrimTitleTail(std::string s) {
     return s;
 }
 
+// 宽松标题键：去空白/中英文标点，并把常见中文数字（一~九、零）换成阿拉伯
+// 数字，解决「第三季」vs「第3季」、「女子推理社 第三季」vs「女子推理社第三季」
+// 这类站点写法差异导致跨源搜索全部 no-match 的问题。
+// 中文数字串 → 阿拉伯数字（零〇一二三四五六七八九十百）。逐字符替换旧实现
+// 会把「十一」变成「十1」、且漏掉「十」，导致「第十季」与「第10季」对不上。
+std::string LooseVideoTitle(std::string s) {
+    const std::wstring w = core::Utf8ToWide(s);
+    // 1) 全角转半角、去空白/标点、ASCII 小写
+    std::wstring t;
+    t.reserve(w.size());
+    for (wchar_t ch : w) {
+        if (ch >= 0xFF01 && ch <= 0xFF5E) ch = static_cast<wchar_t>(ch - 0xFEE0);
+        else if (ch == 0x3000) ch = L' ';
+        if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n') continue;
+        if (ch < 0x80) {
+            ch = static_cast<wchar_t>(towlower(ch));
+            if (!((ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'z')))
+                continue;   // ASCII 标点全部丢弃
+        } else {
+            switch (ch) {
+                case 0x3001: case 0x3002: case 0x00B7: case 0x2014:
+                case 0x2013: case 0x201C: case 0x201D: case 0x2018:
+                case 0x2019: case 0x300A: case 0x300B: case 0x3010:
+                case 0x3011: case 0xFF08: case 0xFF09: case 0xFF1A:
+                case 0xFF0C: case 0xFF01: case 0xFF1F: case 0xFF1B:
+                    continue;
+                default:
+                    break;
+            }
+        }
+        t.push_back(ch);
+    }
+    // 2) 连续中文数字串整体换算：十一→11、二十→20、一百零五→105、二〇二四→2024
+    static const std::wstring kCn = L"零〇一二三四五六七八九十百";
+    std::wstring out;
+    out.reserve(t.size());
+    for (size_t i = 0; i < t.size();) {
+        if (kCn.find(t[i]) == std::wstring::npos) {
+            out.push_back(t[i]);
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        long long total = 0, current = 0;
+        bool has_unit = false, any = false;
+        while (j < t.size() && kCn.find(t[j]) != std::wstring::npos) {
+            const wchar_t c = t[j];
+            int d = -1;
+            if (c == L'零' || c == L'〇') d = 0;
+            else if (c == L'一') d = 1;
+            else if (c == L'二') d = 2;
+            else if (c == L'三') d = 3;
+            else if (c == L'四') d = 4;
+            else if (c == L'五') d = 5;
+            else if (c == L'六') d = 6;
+            else if (c == L'七') d = 7;
+            else if (c == L'八') d = 8;
+            else if (c == L'九') d = 9;
+            if (d >= 0) {
+                if (has_unit) current = d;
+                else current = current * 10 + d;
+            } else if (c == L'十') {
+                if (current == 0) current = 1;
+                total += current * 10;
+                current = 0;
+                has_unit = true;
+            } else if (c == L'百') {
+                if (current == 0) current = 1;
+                total += current * 100;
+                current = 0;
+                has_unit = true;
+            }
+            any = true;
+            ++j;
+        }
+        if (any) out += std::to_wstring(total + current);
+        i = j;
+    }
+    return core::WideToUtf8(out);
+}
+
+// 搜索降级词：把「女子推理社 第三季 第 1 期…」截成「女子推理社 第三季」，
+// 再去掉「第X季」得到「女子推理社」。部分 CMS/原生 spider 对带季数或长
+// 标题的搜索词返回空，用降级词再搜一次能显著提高命中率。
+std::string ShortVideoTitle(const std::string& title) {
+    std::string s = title;
+    for (const char* sep : {"：", ":", " - ", " 第"}) {
+        const std::size_t pos = s.find(sep);
+        if (pos != std::string::npos && pos >= 4) {
+            s = s.substr(0, pos);
+            break;
+        }
+    }
+    // 去尾部「第X季 / 第X部」
+    const std::size_t season = s.rfind("第");
+    if (season != std::string::npos && season >= 4) {
+        const std::string rest = s.substr(season);
+        if (rest.find("季") != std::string::npos ||
+            rest.find("部") != std::string::npos)
+            s = s.substr(0, season);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
+}
+
+// 提取季数（第X季 / 第X部 / Season X）；没有季标记返回 0。
+// 宽松标题会把「三」转成「3」，所以这里按 loose 后的字符串解析。
+int SeasonNumber(const std::string& title) {
+    const std::string s = LooseVideoTitle(title);
+    const std::size_t pos = s.find("第");
+    if (pos != std::string::npos) {
+        std::size_t i = pos + std::string("第").size();
+        int value = 0;
+        bool has_digit = false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            has_digit = true;
+            value = value * 10 + (s[i] - '0');
+            ++i;
+        }
+        if (has_digit && i < s.size()) {
+            const std::string rest = s.substr(i);
+            if (rest.rfind("季", 0) == 0 || rest.rfind("部", 0) == 0)
+                return value;
+        }
+    }
+    const std::size_t season = s.find("season");
+    if (season != std::string::npos) {
+        std::size_t i = season + 6;
+        int value = 0;
+        bool has_digit = false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            has_digit = true;
+            value = value * 10 + (s[i] - '0');
+            ++i;
+        }
+        if (has_digit) return value;
+    }
+    return 0;
+}
+
 // 候选条目是否就是当前影片：先按既有去重键（带年 / 不带年），再按原文与
 // 「去尾部标点」兜底，避免《八仙！》与《八仙》这类站点写法差异漏配。
 bool SameVideoTitle(const ttplayer::video::VideoItem& it,
@@ -1041,7 +1237,23 @@ bool SameVideoTitle(const ttplayer::video::VideoItem& it,
     if (NormalizeVideoTitle(it.title, it.year) == want) return true;
     const std::string plain = NormalizeVideoTitle(it.title, "");
     if (plain == want) return true;
-    return TrimTitleTail(plain) == TrimTitleTail(want);
+    if (TrimTitleTail(plain) == TrimTitleTail(want)) return true;
+    const std::string loose_it = LooseVideoTitle(it.title);
+    const std::string loose_want = LooseVideoTitle(title);
+    if (loose_it == loose_want) return true;
+    // ★ 2026-12-19：季数必须一致。查询「女子推理社 第三季」时，荐片只返回
+    //   「女子推理社」（第一季）/「女子推理社 第二季」；若只做包含匹配会把
+    //   第一季当成第三季打开（用户反馈「进去不是第三季」）。查询带季数时，
+    //   条目必须带同一季数，没有季标记也算不匹配。
+    const int want_season = SeasonNumber(title);
+    const int it_season = SeasonNumber(it.title);
+    if (want_season > 0 && it_season != want_season) return false;
+    // ★ 2026-12-19：对齐 TVBox 的搜索结果身份语义——搜索结果是「站点 + vod_id」
+    //   的精确条目，跨源回退只能接受同一片名（宽松归一后完全相等），不做
+    //   「包含/前缀」模糊匹配，否则「女子推理社 第三季」会被第一季/第二季
+    //   顶替（用户反馈「进去不是第三季」）。找不到精确同名就宁可报没有，
+    //   让用户像 TVBox 一样自己从搜索结果里选其它条目。
+    return false;
 }
 
 // 串行扫描其它站点找同名影片的直链线路。整体截止 25 秒、最多 40 个站点；
@@ -1118,13 +1330,25 @@ CrossSourceOutcome FindCrossSourceDirectLines(
             };
             std::string result;
             try {
-                const ttplayer::video::VideoListing listing =
+                auto find_hit = [&](const ttplayer::video::VideoListing& listing)
+                    -> const ttplayer::video::VideoItem* {
+                    for (const auto& it : listing.items) {
+                        if (SameVideoTitle(it, title, want)) return &it;
+                    }
+                    return nullptr;
+                };
+                ttplayer::video::VideoListing listing =
                     ttplayer::video::FetchSearch(s, title, 1, mgr->network());
-                const ttplayer::video::VideoItem* hit = nullptr;
-                for (const auto& it : listing.items) {
-                    if (SameVideoTitle(it, title, want)) {
-                        hit = &it;
-                        break;
+                const ttplayer::video::VideoItem* hit = find_hit(listing);
+                if (!hit) {
+                    const std::string short_title = ShortVideoTitle(title);
+                    if (!short_title.empty() && short_title != title) {
+                        try {
+                            listing = ttplayer::video::FetchSearch(
+                                s, short_title, 1, mgr->network());
+                            hit = find_hit(listing);
+                        } catch (...) {
+                        }
                     }
                 }
                 if (!hit) {
@@ -1275,13 +1499,26 @@ CrossDetailOutcome FindCrossSourceDetail(
             if (skey == current_key) continue;
             scanned.fetch_add(1, std::memory_order_relaxed);
             try {
-                const ttplayer::video::VideoListing listing =
+                auto find_hit = [&](const ttplayer::video::VideoListing& listing)
+                    -> const ttplayer::video::VideoItem* {
+                    for (const auto& it : listing.items) {
+                        if (SameVideoTitle(it, title, want)) return &it;
+                    }
+                    return nullptr;
+                };
+                ttplayer::video::VideoListing listing =
                     ttplayer::video::FetchSearch(s, title, 1, mgr->network());
-                const ttplayer::video::VideoItem* hit = nullptr;
-                for (const auto& it : listing.items) {
-                    if (SameVideoTitle(it, title, want)) {
-                        hit = &it;
-                        break;
+                const ttplayer::video::VideoItem* hit = find_hit(listing);
+                if (!hit) {
+                    // 带季数/长标题的搜索词很多站点搜不到：降级为片名再搜。
+                    const std::string short_title = ShortVideoTitle(title);
+                    if (!short_title.empty() && short_title != title) {
+                        try {
+                            listing = ttplayer::video::FetchSearch(
+                                s, short_title, 1, mgr->network());
+                            hit = find_hit(listing);
+                        } catch (...) {
+                        }
                     }
                 }
                 if (!hit) continue;
@@ -1706,6 +1943,66 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                 // 不拿 title 顶替——播放窗标题栏按「线路」显示。
                                 std::string line = JsonStr(payload, "line");
                                 if (line.empty()) line = JsonStr(payload, "site");
+
+                                // ★ 2026-12-12：页面可能把豆瓣资料页 / 网盘分享页
+                                // 直接当 url 传来（豆瓣片单卡片）。这种地址不是
+                                // 播放页，打开播放窗只会显示「已跳过」但没有可播
+                                // 线路（用户截图）。这里先剔除死地址：
+                                //   · 有其它可播线路 → 用它作为当前线路；
+                                //   · 全部是死地址 → 回执失败，让页面提示换片源。
+                                const auto dead_url = [](const std::string& u) {
+                                    return u.empty() ||
+                                           IsDoubanReferencePage(u) ||
+                                           ttplayer::video::IsCloudShareUrl(u);
+                                };
+                                std::string play_url = url;
+                                std::wstring play_line = core::Utf8ToWide(line);
+                                if (dead_url(play_url)) {
+                                    for (const auto& src : sources) {
+                                        const std::string su =
+                                            core::WideToUtf8(src.url);
+                                        if (!dead_url(su)) {
+                                            play_url = su;
+                                            if (!src.name.empty())
+                                                play_line = src.name;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (dead_url(play_url)) {
+                                    reply(false, json{},
+                                          "该片源只提供豆瓣资料页/网盘分享页"
+                                          "（不是播放页），没有可播放线路，"
+                                          "请换一个片源");
+                                    return;
+                                }
+                                // 选集 / 线路里也把死地址剔掉，避免选集面板里
+                                // 点开又是同一个「已跳过」死胡同。
+                                {
+                                    std::vector<ttplayer::video::VideoPlayerSource>
+                                        playable_sources;
+                                    for (auto& src : sources) {
+                                        if (!dead_url(core::WideToUtf8(src.url)))
+                                            playable_sources.push_back(src);
+                                    }
+                                    sources = std::move(playable_sources);
+                                    std::vector<ttplayer::video::VideoPlayerEpisode>
+                                        playable_episodes;
+                                    for (auto& ep : episodes) {
+                                        bool ok = !dead_url(
+                                            core::WideToUtf8(ep.url));
+                                        for (const auto& src : ep.sources) {
+                                            if (!dead_url(core::WideToUtf8(
+                                                    src.url))) {
+                                                ok = true;
+                                                break;
+                                            }
+                                        }
+                                        if (ok)
+                                            playable_episodes.push_back(ep);
+                                    }
+                                    episodes = std::move(playable_episodes);
+                                }
                                 const skin::LegacySkin* legacy =
                                     MusicFreeBrowserLegacySkin();
                                 const skin::BrowserSkin* browser =
@@ -1724,8 +2021,8 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                 // TVBox 能播而这里播不了的主因之一。
                                 const VideoPlayContext pctx =
                                     BuildVideoPlayContext(
-                                        vmgr, JsonStr(payload, "site"), line,
-                                        headers);
+                                        vmgr, JsonStr(payload, "site"),
+                                        core::WideToUtf8(play_line), headers);
                                 const HWND owner = MusicFreeBrowserWindow();
                                 if (!owner) {
                                     reply(false, json{},
@@ -1737,11 +2034,10 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                 const std::wstring history_id = RecordVideoHistory(
                                     title, JsonStr(payload, "site"),
                                     JsonStr(payload, "id"), {}, line, episodes,
-                                    core::Utf8ToWide(url));
+                                    core::Utf8ToWide(play_url));
                                 ttplayer::video::ShowVideoPlayer(
-                                    owner, core::Utf8ToWide(url),
-                                    core::Utf8ToWide(title),
-                                    core::Utf8ToWide(line), browser,
+                                    owner, core::Utf8ToWide(play_url),
+                                    core::Utf8ToWide(title), play_line, browser,
                                     pctx.headers, sources, parses,
                                     pctx.player_url, pctx.base_url, episodes,
                                     0, history_id);
@@ -1991,7 +2287,7 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                         !match_title.empty()) {
                                         alt = FindCrossSourceDetail(
                                             mgr, site_key, match_title);
-                                        if (!alt.found)
+                                        if (!alt.found) {
                                             AppendCrossSourceLog(
                                                 "[" + NowStamp() +
                                                 "] OPEN cross-miss 《" +
@@ -2000,6 +2296,12 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                                 " 耗时:" +
                                                 std::to_string(alt.elapsed_ms) +
                                                 "ms");
+                                            if (!first_error.empty())
+                                                first_error +=
+                                                    "；其它片源也暂未找到"
+                                                    "同名可播线路，请换一个"
+                                                    "片源或选择其它条目";
+                                        }
                                         if (alt.found) {
                                             detail = std::move(alt.detail);
                                             use_site = alt.site;
@@ -2121,8 +2423,17 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                             }
                                         }
                                     }
+                                    // 跨源回退后 use_site/detail 已是实际可播源，
+                                    // result.site 必须返回真实站点 key（旧实现写死原
+                                    // site_key：豆瓣片单源回退后前端拿错源，历史/请求头
+                                    // 全部错配）。原站点另存 originSite 供诊断。
+                                    const std::string actual_site_key =
+                                        use_site.key.empty() ? use_site.name
+                                                             : use_site.key;
                                     result = DetailToJson(detail, use_site);
-                                    result["site"] = site_key;
+                                    result["site"] = actual_site_key;
+                                    if (actual_site_key != site_key)
+                                        result["originSite"] = site_key;
                                     if (!cross.first_site.empty())
                                         result["crossSource"] = cross.first_site;
                                     if (alt.found)
@@ -2185,33 +2496,49 @@ void RegisterVideoCommands(MusicFreeBridge& bridge) {
                                                                 pick_line);
                                         // 自动播第一集也必须带站点头 / player：
                                         // 以前这里传 {}，等于把 Referer 全丢了。
+                                        // ★ 2026-12-16：历史/续播必须保存「真正
+                                        //   提供可播线路的站点」而不是被点的豆瓣
+                                        //   片单源。跨源回退后 use_site/detail 已
+                                        //   换成实际源，这里若仍写原 site_key，
+                                        //   播放列表再打开就会拿豆瓣资料页去重解析
+                                        //   并失败（用户截图）。
+                                        const std::string actual_detail_id =
+                                            detail.id.empty() ? item.id
+                                                              : detail.id;
                                         const VideoPlayContext pctx =
                                             BuildVideoPlayContext(
-                                                mgr, site_key, final_line, {});
+                                                mgr, actual_site_key, final_line,
+                                                {});
                                         if (!play_url.empty() && bridge.poster) {
-                                            const std::string detail_id = item.id;
+                                            const std::string detail_id =
+                                                actual_detail_id;
                                             const std::string detail_pic = detail.pic;
                                             bridge.poster([play_url, play_title,
                                                            final_line, srcs, pctx,
                                                            player_episodes,
-                                                           site_key, detail_id,
+                                                           actual_site_key,
+                                                           detail_id,
                                                            detail_pic] {
                                                 OpenVideoPlayerNow(
                                                     play_url, play_title,
                                                     final_line, pctx.headers, srcs,
                                                     pctx.player_url,
                                                     pctx.base_url,
-                                                    player_episodes, site_key,
+                                                    player_episodes,
+                                                    actual_site_key,
                                                     detail_id, detail_pic);
                                             });
                                         }
                                     }
                                 } catch (const std::exception& e) {
                                     ok = false;
-                                    error = std::string("加载选集失败: ") + e.what();
+                                    // UI 侧统一加「加载选集失败：」前缀，这里
+                                    // 只回原始原因，避免出现「加载选集失败：
+                                    // 加载选集失败：当前片源…」的重复文案。
+                                    error = e.what();
                                 } catch (...) {
                                     ok = false;
-                                    error = "加载选集失败: 未知错误";
+                                    error = "未知错误";
                                 }
                                 if (!BridgeAlive()) return;
                                 // 回执会做 JSON 序列化（DumpJsonSafe 已兜住非法
