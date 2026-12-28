@@ -6456,10 +6456,23 @@ void PlayerWindow::PollWaveTrackChange() {
     if (still_requested) static_cast<void>(PlayCurrent());
 }
 
-bool PlayerWindow::PrepareTrackChange(bool same_item) {
+bool PlayerWindow::PrepareTrackChange(bool same_item, bool hard_stop) {
     // 0045B78E replaces +0x4348, retaining only the most recent outgoing
     // sound. Older cancellation stays owned until its worker actually exits.
     PollFadingAudio(true);
+    if (hard_stop) {
+        // 在线曲目（http 占位地址 / CDN 直链）走后台异步解析，新歌要等解析
+        // 完成才真正出声。若沿用淡出尾音 + CreateSuccessor：
+        //   1) 等待期间旧歌被淡出到 0，听感是「点了歌先卡顿/静音」；
+        //   2) 未 reap 的尾音与新流式播放重叠，听感就是「两个播放」。
+        // 因此在线换轨直接硬停旧引擎，保证任一时刻只有一个音频输出。
+        // same_item 时不动引擎：PlayCurrent 可能被 UI/定时器反复调用，避免
+        // 自我打断或打断正在进行的异步解析。
+        if (same_item) return true;
+        CancelWaveTrackChange();
+        audio_->Stop();
+        return true;
+    }
     // Additional clicks replace the destination, not the old curve's start
     // time. No second WaveOut handle exists during this wait.
     if (pending_wave_track_change_) return false;
@@ -6538,7 +6551,11 @@ bool PlayerWindow::PlayCurrent() {
             TrackIntervalMilliseconds(settings_.playback.track_interval);
         return true;
     }
-    if (!PrepareTrackChange(same_item)) {
+    // 在线条目（含 https://ttplayer.invalid/ 懒解析占位地址 / CDN 直链）切歌时
+    // 硬停旧引擎，不产生淡出尾音，避免与异步解析后的新播放重叠成「两个播放」。
+    const bool online_entry =
+        requested_track.path.wstring().rfind(L"http", 0) == 0;
+    if (!PrepareTrackChange(same_item, online_entry)) {
         pending_wave_track_change_ = requested_track;
         RefreshPlaybackUi();
         return true;

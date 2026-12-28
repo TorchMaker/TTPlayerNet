@@ -970,7 +970,9 @@ private:
     // unwinding. Never destroy a session on the UI thread before it exits.
     std::vector<std::shared_ptr<audio::AudioEngine>> fading_audio_;
     void PollFadingAudio(bool cancel = false);
-    [[nodiscard]] bool PrepareTrackChange(bool same_item);
+    // hard_stop: 在线曲目切歌时强制硬停旧引擎，不生成淡出尾音 / successor，
+    //   避免异步解析等待期间旧歌淡出静音 + 尾音与新流式播放重叠造成「双声/卡顿」。
+    [[nodiscard]] bool PrepareTrackChange(bool same_item, bool hard_stop = false);
     void PollWaveTrackChange();
     void CancelWaveTrackChange();
     playlist::PlaylistStore playlists_;

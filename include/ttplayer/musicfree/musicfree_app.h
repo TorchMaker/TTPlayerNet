@@ -225,6 +225,15 @@ DiscoverOutcome GetDiscoverSheets(const std::string& platform,
 bool DownloadTrackFile(const std::wstring& url, const std::filesystem::path& path,
                        std::string* error = nullptr);
 
+// 带自定义请求头 / User-Agent 的下载版本：很多 CDN 直链（网易云 / 酷狗 / 酷我）
+// 要求 Referer、User-Agent 等头才允许下载，头来自插件解析结果（ResolvePlayUrlEx
+// 返回的 MediaSource::headers / user_agent）。headers 里没有 User-Agent 且
+// user_agent 非空时自动补上。
+bool DownloadTrackFileEx(const std::wstring& url, const std::filesystem::path& path,
+                         const std::map<std::string, std::string>& headers,
+                         const std::string& user_agent,
+                         std::string* error = nullptr);
+
 // ---- 下载落点的取名规则（音乐窗的「下载到…」与播放列表的「下载歌曲」共用）----
 
 // 把 Windows 文件名里非法的字符换成 '_'，并去掉结尾的空格与点（这类名字资源管理器

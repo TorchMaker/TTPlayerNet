@@ -8,6 +8,7 @@
 #include "ttplayer/app/startup_trace.h"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -1073,8 +1074,10 @@ SheetTracksOutcome GetSheetTracks(const std::string& platform,
     return out;
 }
 
-bool DownloadTrackFile(const std::wstring& url, const std::filesystem::path& path,
-                       std::string* error) {
+bool DownloadTrackFileEx(const std::wstring& url, const std::filesystem::path& path,
+                         const std::map<std::string, std::string>& headers,
+                         const std::string& user_agent,
+                         std::string* error) {
     auto* mgr = AppMusicFreeManager();
     if (!mgr) {
         if (error) *error = "MusicFree 管理器未初始化";
@@ -1089,10 +1092,23 @@ bool DownloadTrackFile(const std::wstring& url, const std::filesystem::path& pat
         return false;
     }
 
+    // 合并解析结果里的自定义头；没有显式 User-Agent 时用插件返回的 UA。
+    std::map<std::string, std::string> merged = headers;
+    if (!user_agent.empty()) {
+        bool has_ua = false;
+        for (const auto& kv : merged) {
+            std::string k = kv.first;
+            for (char& ch : k)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (k == "user-agent") { has_ua = true; break; }
+        }
+        if (!has_ua) merged["User-Agent"] = user_agent;
+    }
+
     // 下载与写盘都放在调用方的工作线程里（音乐窗就是这么用的），这里只做同步 IO。
     std::vector<std::uint8_t> bytes;
     try {
-        bytes = DownloadBinary(WideToUtf8(url), mgr->network());
+        bytes = DownloadBinary(WideToUtf8(url), mgr->network(), merged);
     } catch (const std::exception& e) {
         if (error) *error = e.what();
         return false;
@@ -1119,6 +1135,11 @@ bool DownloadTrackFile(const std::wstring& url, const std::filesystem::path& pat
         return false;
     }
     return true;
+}
+
+bool DownloadTrackFile(const std::wstring& url, const std::filesystem::path& path,
+                       std::string* error) {
+    return DownloadTrackFileEx(url, path, {}, {}, error);
 }
 
 // ---- 下载落点的取名规则 ----------------------------------------------------

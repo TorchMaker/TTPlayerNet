@@ -207,15 +207,32 @@ bool PlayerWindow::StartOnlineTrackDownload(const playlist::Track& track) {
     std::thread([job, notify, url_hint, platform, song_id, source_raw] {
         std::wstring resolved = url_hint;
         std::wstring error;
-        // 已经存下来的 path 就是解析结果；不像 http 地址时（例如从旧配置恢复的
-        // 条目）再按「音源平台 + 歌曲 id」重新解析一次。
-        if (resolved.rfind(L"http", 0) != 0) {
+        std::map<std::string, std::string> dl_headers;
+        std::string dl_user_agent;
+        // 在线条目在播放列表里的 path 可能是「懒解析占位地址」
+        // （https://ttplayer.invalid/online/<platform>/<id>，见 LazyPlaceholderUrl）
+        // 或网页音源占位（https://ttpbrowser.invalid/...）。它们以 http 开头但只是
+        // 「待解析」标记，绝不能被当成真实下载地址——旧实现只看 http 前缀就跳过
+        // 解析，WinHTTP 去连 ttplayer.invalid 直接 DNS 失败（错误码 12007）。
+        // 现在：占位地址 / 非 http（旧配置恢复的条目）一律按「平台 + 歌曲 id」现解析
+        // 真实直链，并带上解析结果里的 headers / UA 一起下载。
+        const bool placeholder =
+            resolved.rfind(L"https://ttplayer.invalid/", 0) == 0 ||
+            resolved.rfind(L"https://ttpbrowser.invalid/", 0) == 0;
+        if (placeholder || resolved.rfind(L"http", 0) != 0) {
             std::string reason;
+            resolved.clear();
             try {
-                resolved = core::Utf8ToWide(
-                    musicfree::ResolvePlayUrl(platform, song_id, &reason, &source_raw));
-            } catch (const std::exception&) {
-                resolved.clear();
+                const auto src = musicfree::ResolvePlayUrlEx(
+                    platform, song_id, &reason, &source_raw);
+                if (src && !src->url.empty()) {
+                    resolved = core::Utf8ToWide(src->url);
+                    dl_headers = src->headers;
+                    dl_user_agent = src->user_agent;
+                }
+            } catch (const std::exception& e) {
+                reason = e.what();
+            } catch (...) {
             }
             if (resolved.empty()) {
                 error = reason.empty() ? L"无法解析播放地址"
@@ -226,8 +243,9 @@ bool PlayerWindow::StartOnlineTrackDownload(const playlist::Track& track) {
         std::int64_t bytes = 0;
         if (error.empty()) {
             std::string reason;
-            ok = musicfree::DownloadTrackFile(
-                resolved, std::filesystem::path(job->path), &reason);
+            ok = musicfree::DownloadTrackFileEx(
+                resolved, std::filesystem::path(job->path), dl_headers,
+                dl_user_agent, &reason);
             if (ok) {
                 std::error_code size_error;
                 const auto size = std::filesystem::file_size(job->path, size_error);
@@ -541,6 +559,7 @@ bool PlayerWindow::HandleOnlinePlayResolved(LPARAM payload) {
 
     const playlist::Track track = playlists_.At(playlist_index).Tracks()[row];
     CancelWaveTrackChange();       // 清掉可能卡住的换轨淡出状态
+    PollFadingAudio(true);         // 硬停任何残留淡出尾音，避免与新播放重叠成「双声」
     pending_online_resolve_ = false;
     playback_source_open_ = false;
 
@@ -564,6 +583,10 @@ bool PlayerWindow::HandleOnlinePlayResolved(LPARAM payload) {
             opened_track_ = track;
             settings_.player.playing_file_name = core::Utf8ToWide(url);
             settings_.player.playing_time = 0;
+            // 首次解析起播就顺手后台落盘：下一次点同一首直接命中本地副本，
+            // 不再走「异步解析 + 流式起播」，消除「第一次卡、停止再播就好」。
+            if (!is_hls)
+                StartOnlineTrackBackgroundCache(track, url, headers, user_agent);
             RefreshPlaybackUi();
             return true;
         }
@@ -591,9 +614,14 @@ bool PlayerWindow::HandleOnlineCacheReady(LPARAM payload) {
         platform != info.platform || song_id != info.song_id) return true;
     std::filesystem::path local;
     if (!ResolveOnlineTrackLocalCopy(track, local)) return true;
-    // 流式已经在正常推进就别从头重播；否则用本地副本真正出声。
-    const bool advancing = audio_->State() == audio::PlaybackState::playing &&
-        audio_->Position().count() > 0;
+    // 流式已经在推进 / 已打开就别从头重播；否则用本地副本真正出声。
+    // 旧判定只看 Position()>0：流式刚打开、尚未解出首个采样时 Position() 仍为 0，
+    // 后台缓存落盘完成就会 SelectTrackFrom(...,true) 用本地副本从头重播，与正在
+    // 起播的流式播放叠加成「两个播放 / 卡顿」。现在只要当前曲目流式源已打开
+    // （playback_source_open_）或仍在异步解析，就绝不重播。
+    const bool advancing = playback_source_open_ || pending_online_resolve_ ||
+        (audio_->State() == audio::PlaybackState::playing &&
+         audio_->Position().count() > 0);
     if (!advancing) SelectTrackFrom(info.playlist_index, info.row, true);
     return true;
 }
@@ -611,11 +639,8 @@ void PlayerWindow::StartOnlineTrackBackgroundCache(
     const std::string& user_agent) {
     std::string platform;
     std::string song_id;
-    // headers / user_agent 目前未直接传给 DownloadTrackFile（它走与插件搜索同一条
-    // 网络链路，无需逐条重复头）。保留参数是为了让 PlayCurrent 的双路调用签名统一，
-    // 且将来若要为受 Referer/UA 保护的链接也做后台落盘，可直接在这里接上。
-    (void)headers;
-    (void)user_agent;
+    // headers / user_agent 来自解析结果（ResolvePlayUrlEx），交给下载层一并发送：
+    // 网易云 / 酷狗 / 酷我的 CDN 直链常要 Referer / UA，不带会 403 或拿到错误内容。
     if (!OnlineTrackIdentity(track, &platform, &song_id)) return;
     // 已经命中本地副本（path 非 http）就没有缓存的必要了。
     if (track.path.wstring().rfind(L"http", 0) != 0) return;
@@ -652,10 +677,11 @@ void PlayerWindow::StartOnlineTrackBackgroundCache(
     const size_t target_playlist = playlists_.ActiveIndex();
     const size_t target_row = current_.value_or(0);
     std::thread([platform, song_id, final_target, temp_target, resolved_url,
-                 notify, target_playlist, target_row] {
+                 headers, user_agent, notify, target_playlist, target_row] {
         std::string reason;
-        bool ok = musicfree::DownloadTrackFile(
-            core::Utf8ToWide(resolved_url), temp_target, &reason);
+        bool ok = musicfree::DownloadTrackFileEx(
+            core::Utf8ToWide(resolved_url), temp_target, headers, user_agent,
+            &reason);
         if (ok) {
             std::error_code rename_error;
             std::filesystem::rename(temp_target, final_target, rename_error);
