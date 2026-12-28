@@ -1,10 +1,12 @@
-2026-12-27 安装包校验
-安装包已重新构建，包含 a043d33 的「HLS 播放引擎 / 缓冲进度 / 鼠标交互」修复：
-HLS(m3u8) 线路改由本地代理 + WebView2 + hls.js 播放（分片转发、代理 403 回退直连、
-起播超时与致命错误自动换线）；缓冲进度由页面 <video>.buffered 回推，驱动进度条
-缓冲段与「正在缓冲 n%」浮层；WebView2 画面区鼠标事件按视口比例回传宿主，
-支持单击暂停、双击全屏、全屏底部按钮点击与悬停高亮。
+2026-12-28 安装包校验
+安装包已重新构建，包含 238b3ee 的「在线歌曲下载失败 + 音乐窗点歌卡顿」修复：
+播放列表在线曲目下载前识别懒解析占位地址（https://ttplayer.invalid/...
+与 https://ttpbrowser.invalid/...），按「音源平台 + 歌曲 id」现解析真实直链，
+并通过 DownloadTrackFileEx 带上解析结果里的 Referer / User-Agent 下载，
+解决 WinHttpSendRequest 错误码 12007；音乐窗点歌（在线异步解析场景）切歌时
+硬停旧音频引擎，不生成淡出尾音 / successor，首播成功后立即后台落盘本地副本，
+后台缓存就绪且流式已打开时绝不重播，消除「两个播放 / 卡顿，停止再播放就好」。
 安装源目录 TTPlayer/ 与源码构建产物 sha256 一致：
-  TTPlayer.exe       = 57102836f25bc79f731b90cfe2a66454df421dbc822fccdaef7f5075d58e2a2e
+  TTPlayer.exe       = ea45b88ecd486a338c230eed041a3a6e782b19071f8d674b52cd35d158fd119e
   ttplayer_video.dll = c5427e28606e96d7c69c853bc21536c1e53c6145db8449b6762cbf0b7229fa2b
   ttp_v_hls.dll      = 493f2451b08b6edf33c221051848c7d36f568f52c6d9163eaf0d19def7f26630
